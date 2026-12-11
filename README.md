@@ -100,3 +100,7 @@ Load recovery 等关键行为。
 
 完整 ChipLab 功能、性能、综合实现和 bitstream 流程依赖外部 ChipLab 工程，
 不包含在本仓库中。
+
+## 实验分支
+
+[Cache 时序实验](https://github.com/CPUSTCPU/CPUSTCore/tree/experiment/dcache)，对dcache的改进，仿真IPC有收益，尚未上板。
