@@ -96,6 +96,9 @@ class MissStatusHoldingRegisterIO extends Bundle {
     val refill = Decoupled(new DcacheMshrRefill)
     val memory = new MshrMemoryIO
     val storeComplete = Output(Valid(new StoreReadyEvent))
+    val atomicStore = Input(Bool())
+    val drainStores = Input(Bool())
+    val pendingStore = Output(Bool())
     val progress = Output(Bool())
     val loadWaiterFlush = Input(Bool())
     val loadReturn = Output(Vec(
@@ -105,7 +108,10 @@ class MissStatusHoldingRegisterIO extends Bundle {
     val idle = Output(Bool())
 }
 
-class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
+class MissStatusHoldingRegister(
+    enableDebug: Boolean = false,
+    storeMissCoalesceCycles: Int = 0
+) extends Module {
     val io = IO(new MissStatusHoldingRegisterIO)
 
     // Baseline data flow:
@@ -220,6 +226,47 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     val refillFire = io.refill.fire
     val countAfterRefill = count - refillFire.asUInt
     val responseCycle = io.memory.readResp.fire
+    val headStoreWen = headEntry.storeWen.asUInt
+    val canServiceHead = headValid && !readOutstanding && !refillValid &&
+        !wbb.io.queryHit && !io.victimReq.valid
+    val earlyStoreCompletion = (storeMissCoalesceCycles > 0).B && !io.atomicStore
+    val localRefill = WireDefault(false.B)
+    val readHead = WireDefault(canServiceHead)
+    io.pendingStore := false.B
+
+    if (storeMissCoalesceCycles > 0) {
+        val headAge = RegInit(0.U(log2Ceil(storeMissCoalesceCycles + 1).W))
+        when(!headValid || refillFire) {
+            headAge := 0.U
+        }.elsewhen(headAge < storeMissCoalesceCycles.U) {
+            headAge := headAge + 1.U
+        }
+
+        val readOffered = RegInit(false.B)
+        when(io.memory.readReq.fire) {
+            readOffered := false.B
+        }.elsewhen(io.memory.readReq.valid) {
+            readOffered := true.B
+        }
+
+        val liveEntries = (0 until length).map(index => index.U < count)
+        val waitingLoad = entries.zip(liveEntries).map { case (entry, live) =>
+            live && entry.waiterCount.orR
+        }.reduce(_ || _)
+        io.pendingStore := entries.zip(liveEntries).map { case (entry, live) =>
+            live && entry.storeWen.asUInt.orR
+        }.reduce(_ || _)
+
+        // Collect committed Stores in the existing byte overlay. A full
+        // overlay supplies a refill by itself. A Load, drain or resource
+        // pressure can demand the missing bytes before the age limit.
+        val needsMemory = !headStoreWen.orR || waitingLoad ||
+            headAge === storeMissCoalesceCycles.U || count >= (length - 1).U ||
+            io.atomicStore || io.drainStores
+        localRefill := canServiceHead && headStoreWen.andR && !readOffered
+        readHead := canServiceHead && (readOffered || (!headStoreWen.andR && needsMemory))
+    }
+    val captureRefill = responseCycle || localRefill
 
     // -------------------------------------------------------------------------
     // Admission and two-port request classification
@@ -230,12 +277,10 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     val hitOH1 = lineHits(io.req1.bits.linePaddr)
     val lineHit0 = hitOH0.asUInt.orR
     val lineHit1 = hitOH1.asUInt.orR
-    // Preserve the baseline two-line reservation for allocations. Loads may
-    // still coalesce into a live line when capacity is reserved, but Stores do
-    // not: allowing a Store hit in that state makes the otherwise Load-only
-    // tail entry's entire 512-bit Store overlay independently writable.
+    // Reserve two entries for a pair of new lines. With Store combining
+    // enabled, the reservation does not prevent merging into a live overlay.
     val hasTwoFreeEntries = count <= (length - 2).U
-    val requestAdmissionOpen = !refillValid && !responseCycle
+    val requestAdmissionOpen = !refillValid && !captureRefill
     val loadAdmissionOpen = requestAdmissionOpen && !io.loadWaiterFlush
     val req1HitWaiterCount = Mux1H(hitOH1, entries.map(_.waiterCount))
     val req1HitHasSlot = req1HitWaiterCount < waiterSlots.U
@@ -266,7 +311,8 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     val req0LoadNewReady = !lineHit0 && hasTwoFreeEntries
     val req0LoadReady = loadAdmissionOpen &&
         (req0LoadHitReady || req0LoadNewReady)
-    io.storeAdmissionReady := requestAdmissionOpen && hasTwoFreeEntries
+    io.storeAdmissionReady := requestAdmissionOpen &&
+        (hasTwoFreeEntries || (earlyStoreCompletion && lineHit0))
     io.req0.ready := Mux(
         io.req0.bits.store,
         io.storeAdmissionReady,
@@ -284,7 +330,7 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     // Capacity notification and global idle state
     // -------------------------------------------------------------------------
     // A blocked request may be waiting on line capacity, a full waiter set, or
-    // the response-cycle freeze. Any retired entry is useful progress;
+    // a head response capture. Any retired entry is useful progress;
     // wake all such requests and let the normal DCache/MSHR lookup retry them.
     io.progress := refillFire
     io.idle :=
@@ -321,9 +367,10 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
         firstAllocEntry.storeWen(word) := Mux(selected, alignedStoreMask, 0.U)
         firstAllocEntry.storeBuffer(word) := Mux(selected, alignedStoreData, 0.U)
     }
-    firstAllocEntry.sqMask := Mux(firstAllocStore, io.req0.bits.sqindex, 0.U)
+    val firstAllocWaitsForRefill = firstAllocStore && !earlyStoreCompletion
+    firstAllocEntry.sqMask := Mux(firstAllocWaitsForRefill, io.req0.bits.sqindex, 0.U)
     firstAllocEntry.sqHighMask := Mux(
-        firstAllocStore && io.req0.bits.sqindexHigh,
+        firstAllocWaitsForRefill && io.req0.bits.sqindexHigh,
         io.req0.bits.sqindex,
         0.U
     )
@@ -375,13 +422,15 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
                         entries(index).storeWen(word) | alignedStoreMask
                 }
             }
-            lineUpdatedEntries(index).sqMask :=
-                entries(index).sqMask | io.req0.bits.sqindex
-            lineUpdatedEntries(index).sqHighMask := entries(index).sqHighMask | Mux(
-                io.req0.bits.sqindexHigh,
-                io.req0.bits.sqindex,
-                0.U
-            )
+            when(!earlyStoreCompletion) {
+                lineUpdatedEntries(index).sqMask :=
+                    entries(index).sqMask | io.req0.bits.sqindex
+                lineUpdatedEntries(index).sqHighMask := entries(index).sqHighMask | Mux(
+                    io.req0.bits.sqindexHigh,
+                    io.req0.bits.sqindex,
+                    0.U
+                )
+            }
         }
 
         when(newReq0 && index.U === countAfterRefill) {
@@ -457,17 +506,14 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     wbb.io.enqueue(1).bits := 0.U.asTypeOf(new WritebackRequest)
 
     wbb.io.queryPaddr := headPaddr
-    io.memory.readReq.valid := headValid && !readOutstanding && !refillValid &&
-        !wbb.io.queryHit && !io.victimReq.valid
+    io.memory.readReq.valid := readHead
     io.memory.readReq.bits.paddr := headPaddr
     io.memory.readResp.ready := readOutstanding && !refillValid
 
-    // Requests are frozen on the response cycle, so the registered head Store
-    // overlay is already final. No second 512-bit same-cycle rescue mux is
-    // needed here.
-    val responseStoreWenBits = headEntry.storeWen.asUInt
+    // The head is frozen on the response cycle, so its registered Store
+    // overlay is already final.
     val responseStoreData = Cat(headEntry.storeBuffer.reverse)
-    val responseStoreBitMask = byteMaskToBitMask(responseStoreWenBits)
+    val responseStoreBitMask = byteMaskToBitMask(headStoreWen)
     val responseMergedData =
         (io.memory.readResp.bits.data & ~responseStoreBitMask) |
             (responseStoreData & responseStoreBitMask)
@@ -484,13 +530,17 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
         refillValid := true.B
         readOutstanding := false.B
     }
+    when(localRefill) {
+        refillData := responseStoreData
+        refillLowerDirty := false.B
+        refillValid := true.B
+    }
 
     // -------------------------------------------------------------------------
     // Store overlay, DCache refill, and Store completion
     // -------------------------------------------------------------------------
     // The refill payload is the lower-memory line with the head entry's latest
     // Store bytes applied. The FIFO retires only when DCache accepts it.
-    val headStoreWen = headEntry.storeWen.asUInt
     io.refill.valid := refillValid
     io.refill.bits.paddr := headPaddr
     io.refill.bits.dirty := refillLowerDirty || headStoreWen.orR
@@ -527,7 +577,7 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
             val secondSlot = lane + DcacheConfig.nPorts
             returnWaiter(lane) := entries(0).waiters(secondSlot)
         }
-    }.elsewhen(responseCycle) {
+    }.elsewhen(captureRefill) {
         assert((!returnValid.asUInt.orR && !lateReturnPending.asUInt.orR) ||
             restartReturn,
             "MSHR: a new response must not overlap a pending Load return")
@@ -545,13 +595,32 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
     }
 
     val representativeSqindex = PriorityEncoderOH(headEntry.sqMask)
-    io.storeComplete.valid := refillFire && headStoreWen.orR
+    io.storeComplete.valid := refillFire && headEntry.sqMask.orR
     io.storeComplete.bits.paddr := headPaddr
     io.storeComplete.bits.sqindex := representativeSqindex
     io.storeComplete.bits.sqindexHigh :=
         (representativeSqindex & headEntry.sqHighMask).orR
     io.storeComplete.bits.sqMask := headEntry.sqMask
     io.storeComplete.bits.sqHighMask := headEntry.sqHighMask
+
+    if (storeMissCoalesceCycles > 0) {
+        val storeAccepted = reqFire0 && io.req0.bits.store && earlyStoreCompletion
+        val completed = Reg(new StoreReadyEvent)
+        val completedValid = RegNext(storeAccepted, false.B)
+        when(storeAccepted) {
+            completed.paddr := fullLinePaddr(io.req0.bits.linePaddr)
+            completed.sqindex := io.req0.bits.sqindex
+            completed.sqindexHigh := io.req0.bits.sqindexHigh
+            completed.sqMask := io.req0.bits.sqindex
+            completed.sqHighMask := Mux(io.req0.bits.sqindexHigh, io.req0.bits.sqindex, 0.U)
+        }
+        when(completedValid) {
+            assert(!(refillFire && headEntry.sqMask.orR),
+                "MSHR: buffered Store completion must not overlap serialized Store completion")
+            io.storeComplete.valid := true.B
+            io.storeComplete.bits := completed
+        }
+    }
 
     when(refillFire) {
         refillValid := false.B
@@ -656,8 +725,8 @@ class MissStatusHoldingRegister(enableDebug: Boolean = false) extends Module {
             "MSHR: registered WBB capacity must match physical capacity")
         assert(!(refillFire && (reqFire0 || reqFire1)),
             "MSHR: DCache must block new requests during refill")
-        assert(!(responseCycle && (reqFire0 || reqFire1)),
-            "MSHR: response-cycle requests must replay after refill progress")
+        assert(!(captureRefill && (reqFire0 || reqFire1)),
+            "MSHR: requests must replay after refill capture")
         assert(count +& enqCount <= length.U + refillFire.asUInt,
             "MSHR: enqueue must not overflow the entry array")
 

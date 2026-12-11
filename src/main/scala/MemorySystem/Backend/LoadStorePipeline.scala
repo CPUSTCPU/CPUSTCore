@@ -68,7 +68,8 @@ class LoadStorePipelineIO(enablePerfCounters: Boolean = false) extends Bundle {
 
 class LoadStorePipeline(
     useBlackBoxRam: Boolean = true,
-    enablePerfCounters: Boolean = false
+    enablePerfCounters: Boolean = false,
+    storeMissCoalesceCycles: Int = 0
 ) extends Module {
     val io = IO(new LoadStorePipelineIO(enablePerfCounters))
 
@@ -76,7 +77,9 @@ class LoadStorePipeline(
     val storeIssueBuffer = Module(new StoreIssueBuffer)
     val loadStateTable = Module(new LoadStateTable(enableDebug = false))
     val dcache = Module(new DCache(useBlackBoxRam))
-    val mshr = Module(new MissStatusHoldingRegister(enableDebug = false))
+    val mshr = Module(new MissStatusHoldingRegister(
+        enableDebug = false, storeMissCoalesceCycles = storeMissCoalesceCycles
+    ))
 
     object AtomicState extends ChiselEnum {
         val Idle, CachedIssue, CachedWait, UncachedIssue, UncachedWait = Value
@@ -86,6 +89,7 @@ class LoadStorePipeline(
     val atomicReq = Reg(new AtomicStoreRequest)
     val atomicTag = 1.U(StoreQueueConfig.length.W)
     val atomicActive = atomicState =/= AtomicState.Idle
+    val pendingStoreBlocksUncached = mshr.io.pendingStore
     val baseDrainDone =
         !storeQueue.io.committedMask.orR &&
         dcache.io.idle &&
@@ -171,6 +175,7 @@ class LoadStorePipeline(
 
     val normalUncacheStoreValid =
         !atomicActive &&
+        !pendingStoreBlocksUncached &&
         storeQueue.io.dequeue.valid &&
         storeQueue.io.dequeue.bits.uncache
     io.uncache.storeReq.valid := atomicUncachedIssue || normalUncacheStoreValid
@@ -256,10 +261,10 @@ class LoadStorePipeline(
     io.llCommitPaddr := loadStateTable.io.llCommitPaddr
     loadStateTable.io.robHeadLoad := io.robHeadLoad
     io.uncache.loadReq.valid :=
-        !io.quiesce && loadStateTable.io.uncacheReq.valid
+        !io.quiesce && !pendingStoreBlocksUncached && loadStateTable.io.uncacheReq.valid
     io.uncache.loadReq.bits := loadStateTable.io.uncacheReq.bits
     loadStateTable.io.uncacheReq.ready :=
-        !io.quiesce && io.uncache.loadReq.ready
+        !io.quiesce && !pendingStoreBlocksUncached && io.uncache.loadReq.ready
     for (port <- 0 until LoadQueueConfig.EnqNum) {
         loadStateTable.io.entry(port) := loadEntrance(port)
         loadStateTable.io.entry(port).valid := loadEntranceFire(port)
@@ -298,6 +303,9 @@ class LoadStorePipeline(
     mshr.io.req1 <> dcache.io.mshrIO.req1
     dcache.io.mshrIO.storeAdmissionReady := mshr.io.storeAdmissionReady
     mshr.io.loadWaiterFlush := loadResultKill
+    mshr.io.atomicStore := atomicActive
+    mshr.io.drainStores := io.quiesce || storeQueue.io.pendingUncacheStore ||
+        loadStateTable.io.uncacheReq.valid
 
     def rebuildMshrLoadResult(compact: MshrLoadResult): LoadResult = {
         val result = WireDefault(0.U.asTypeOf(new LoadResult))
@@ -557,7 +565,7 @@ class LoadStorePipeline(
     storeQueue.io.dequeue.ready := !atomicActive && !storeRetryBarrier &&
         !storeMshrBlocked && Mux(
             storeQueue.io.dequeue.bits.uncache,
-            io.uncache.storeReq.ready,
+            !pendingStoreBlocksUncached && io.uncache.storeReq.ready,
             storeIssueBuffer.io.enqueue.ready)
 
     val cachedStoreDequeueFire = storeQueue.io.dequeue.fire &&
@@ -724,6 +732,7 @@ class LoadStorePipeline(
         val dcacheResp = dcache.io.mainPp(port).resp
         val dcacheIsLoad = dcacheResp.bits.inst.uop.isLD
         val mshrSelected = mshr.io.loadReturn(port).valid && !loadResultKill
+        dcache.io.mshrResultLaneBusy(port) := mshrSelected
         val mshrResult = rebuildMshrLoadResult(mshr.io.loadReturn(port).bits)
         val dcacheResultValid = dcacheResp.valid && dcacheIsLoad
         val cachedResultValid = mshrSelected || dcacheResultValid
@@ -814,8 +823,6 @@ class LoadStorePipeline(
         }
 
         when(mshr.io.loadReturn(port).valid) {
-            assert(!dcache.io.requestAvailable(port),
-                s"LoadStorePipeline: direct MSHR return must own request lane $port")
             assert(!dcacheResp.valid,
                 s"LoadStorePipeline: direct MSHR return must own result lane $port")
             assert(PopCount(mshrResult.inst.ldindex) === 1.U,

@@ -7,8 +7,13 @@ case class MemSysConfig(
     enableL2: Boolean = MemorySystemConfig.L2Cache.enabled,
     l2Sets: Int = MemorySystemConfig.L2Cache.sets,
     l2Ways: Int = MemorySystemConfig.L2Cache.ways,
-    l2LineBytes: Int = MemorySystemConfig.L2Cache.lineBytes
-)
+    l2LineBytes: Int = MemorySystemConfig.L2Cache.lineBytes,
+    l2WriteAllocate: Boolean = true,
+    storeMissCoalesceCycles: Int = 32,
+    l2EarlyMissResponse: Boolean = false
+) {
+    require(storeMissCoalesceCycles >= 0)
+}
 
 // Compatibility views keep the memory-system API stable while the canonical
 // values are maintained in Config/Parameters.scala.

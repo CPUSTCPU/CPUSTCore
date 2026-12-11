@@ -86,7 +86,8 @@ class MemorySubSystem(
     val tlb = Module(new TLB(nPorts = 4))
     val loadStorePipeline = Module(new LoadStorePipeline(
         useBlackBoxRam = useBlackBoxRam,
-        enablePerfCounters = enablePerfCounters
+        enablePerfCounters = enablePerfCounters,
+        storeMissCoalesceCycles = memSysConfig.storeMissCoalesceCycles
     ))
     val midLayerArbiter = Module(new MidLayerArbiter)
     val externalAXIArbiter = Module(new ExternalAXIArbiter)

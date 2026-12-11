@@ -115,7 +115,9 @@ class UnifiedL2Cache(
     )).io)
     val replacePtr = RegInit(VecInit.fill(nSets)(0.U(wayBits.W)))
 
-    val sInit :: sIdle :: sLookup :: sData :: sWaitMiss :: sSnoopLookup :: sSnoopData :: sMaintenanceLookup :: sMaintenanceWriteIssue :: sMaintenanceWriteWait :: Nil = Enum(10)
+    val (sInit :: sIdle :: sLookup :: sData :: sWaitMiss :: sSnoopLookup :: sSnoopData ::
+        sMaintenanceLookup :: sMaintenanceWriteIssue :: sMaintenanceWriteWait ::
+        sWriteAroundIssue :: sWriteAroundWait :: Nil) = Enum(12)
     val state = RegInit(sInit)
     val initIndex = RegInit(0.U(indexBits.W))
 
@@ -142,6 +144,7 @@ class UnifiedL2Cache(
     val linePayload = Reg(UInt(lineBits.W))
     val missWriteSent = RegInit(false.B)
     val missWriteDone = RegInit(false.B)
+    val missResponseQueued = RegInit(false.B)
 
     val snoopReq = Reg(new L2UncacheWriteSnoopRequest)
     val snoopHitReg = RegInit(false.B)
@@ -220,6 +223,9 @@ class UnifiedL2Cache(
     val missReadyToInstall = missValid && missRefillValid && missWriteDone
     val installStateAvailable = state === sIdle || state === sWaitMiss
     val installMiss = missReadyToInstall && installStateAvailable && !respValid
+    val earlyMissResponse = memSysConfig.l2EarlyMissResponse.B &&
+        missValid && !missWrite && missRefillValid && !missWriteDone &&
+        !missResponseQueued && installStateAvailable && !respValid
     val requestSet = getIndex(io.upstream.req.bits.paddr)
     val requestBlockedByMiss = missValid && (
         missWrite || io.upstream.req.bits.write || requestSet === missSet
@@ -242,12 +248,14 @@ class UnifiedL2Cache(
     // A snoop is rare and serialized.  Giving it priority when valid avoids
     // exposing a stale resident line after the uncached store has completed.
     io.upstream.req.ready := state === sIdle && !respValid && !installMiss &&
+        !earlyMissResponse &&
         !requestBlockedByMiss && !snoopRespValid && !maintenanceRespValid &&
         !io.maintenanceReq.valid && !io.uncacheWriteSnoopReq.valid
     val requestFire = io.upstream.req.fire
 
     val setMask = ((((BigInt(1) << indexBits) - 1) << offsetBits).U(32.W))
     io.upstream.miss.accepting := state === sIdle && !respValid && !installMiss &&
+        !earlyMissResponse &&
         !snoopRespValid && !maintenanceRespValid &&
         !io.maintenanceReq.valid && !io.uncacheWriteSnoopReq.valid
     io.upstream.miss.active := missValid
@@ -264,18 +272,13 @@ class UnifiedL2Cache(
     io.downstream.readResp.ready := missValid && !missWrite && missReadSent &&
         !missRefillValid
     val maintenanceWriteIssue = state === sMaintenanceWriteIssue
-    io.downstream.writeReq.valid := maintenanceWriteIssue ||
+    val writeAroundIssue = state === sWriteAroundIssue
+    io.downstream.writeReq.valid := maintenanceWriteIssue || writeAroundIssue ||
         (missValid && missVictimDirty && !missWriteSent)
-    io.downstream.writeReq.bits.paddr := Mux(
-        maintenanceWriteIssue,
-        maintenanceWriteAddr,
-        missVictimAddr
-    )
-    io.downstream.writeReq.bits.data := Mux(
-        maintenanceWriteIssue,
-        dataReadLine,
-        missVictimData
-    )
+    io.downstream.writeReq.bits.paddr := Mux(writeAroundIssue, lookupReq.paddr,
+        Mux(maintenanceWriteIssue, maintenanceWriteAddr, missVictimAddr))
+    io.downstream.writeReq.bits.data := Mux(writeAroundIssue, linePayload,
+        Mux(maintenanceWriteIssue, dataReadLine, missVictimData))
 
     val metaEnable = WireDefault(false.B)
     val metaWrite = WireDefault(false.B)
@@ -390,7 +393,7 @@ class UnifiedL2Cache(
     val perfPulse = WireDefault(0.U.asTypeOf(new UnifiedL2PerfEvents))
     perfPulse.busy := state =/= sIdle || missValid || respValid ||
         snoopRespValid || maintenanceRespValid
-    perfPulse.dirtyWriteback := io.downstream.writeReq.fire
+    perfPulse.dirtyWriteback := io.downstream.writeReq.fire && !writeAroundIssue
     when(state === sData) {
         when(lookupReq.write) {
             perfPulse.writeHit := lookupHitReg
@@ -423,7 +426,7 @@ class UnifiedL2Cache(
             "UnifiedL2Cache: refill address mismatch")
         missRefillValid := true.B
     }
-    when(io.downstream.writeReq.fire && !maintenanceWriteIssue) {
+    when(io.downstream.writeReq.fire && !maintenanceWriteIssue && !writeAroundIssue) {
         missWriteSent := true.B
     }
     when(io.downstream.writeResp.valid && missValid && missVictimDirty && missWriteSent) {
@@ -432,20 +435,29 @@ class UnifiedL2Cache(
         missWriteDone := true.B
     }
 
-    when(installMiss) {
-        replacePtr(missSet) := nextWay(missWay)
+    // A buffered read can complete while the old victim is still on the
+    // write path. Keep the set reserved until the victim is acknowledged
+    // and the new line actually reaches the L2 banks.
+    when(earlyMissResponse || (installMiss && !missResponseQueued)) {
         respValid := true.B
         respBits.source := missReq.source
         respBits.write := missWrite
         respBits.paddr := missReq.paddr
         respBits.data := Mux(missWrite, 0.U, linePayload)
         respBits.dirty := false.B
+    }
+    when(earlyMissResponse) {
+        missResponseQueued := true.B
+    }
+    when(installMiss) {
+        replacePtr(missSet) := nextWay(missWay)
         missValid := false.B
         missVictimDirty := false.B
         missReadSent := false.B
         missRefillValid := false.B
         missWriteSent := false.B
         missWriteDone := false.B
+        missResponseQueued := false.B
     }
 
     switch(state) {
@@ -493,6 +505,10 @@ class UnifiedL2Cache(
                 state := sIdle
             }.elsewhen(missValid) {
                 state := sWaitMiss
+            }.elsewhen(lookupReq.write && !memSysConfig.l2WriteAllocate.B) {
+                // An L1 victim is a full line. On an L2 miss it can go
+                // directly to memory without replacing any resident line.
+                state := sWriteAroundIssue
             }.otherwise {
                 missValid := true.B
                 missWrite := lookupReq.write
@@ -555,6 +571,26 @@ class UnifiedL2Cache(
                     "UnifiedL2Cache: maintenance write response address mismatch")
                 maintenanceRespValid := true.B
                 maintenanceRespBits.operation := maintenanceReq.operation
+                state := sIdle
+            }
+        }
+        is(sWriteAroundIssue) {
+            when(io.downstream.writeReq.fire) {
+                state := sWriteAroundWait
+            }
+        }
+        is(sWriteAroundWait) {
+            when(io.downstream.writeResp.valid) {
+                assert(io.downstream.writeResp.bits.paddr === lookupReq.paddr,
+                    "UnifiedL2Cache: write-around response address mismatch")
+                // Keep the cache entrance closed until memory acknowledges
+                // the write. A later miss must observe the new contents.
+                respValid := true.B
+                respBits.source := lookupReq.source
+                respBits.write := true.B
+                respBits.paddr := lookupReq.paddr
+                respBits.data := 0.U
+                respBits.dirty := false.B
                 state := sIdle
             }
         }

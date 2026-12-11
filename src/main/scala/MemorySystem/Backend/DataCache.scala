@@ -103,6 +103,7 @@ class DCacheIO extends Bundle {
     val mshrIO = new DcacheMshrIO
     val maintenanceReq = Flipped(Decoupled(new DcacheMaintenanceRequest))
     val maintenanceResp = Decoupled(new DcacheMaintenanceResponse)
+    val mshrResultLaneBusy = Input(Vec(DcacheConfig.nPorts, Bool()))
     val forwardSources = Input(Vec(StoreQueueConfig.length, new StoreForwardSource))
     val stdBypass = Input(Vec(LoadQueueConfig.EnqNum, Valid(new StoreDataBypass)))
     val loadStoreFail = Output(Vec(DcacheConfig.nPorts, new DcacheLoadFailBus))
@@ -699,15 +700,22 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
             getIndex(s2(port).req.paddr) === refillIndex &&
             (s2(port).hits & refillWayOH).orR
     })
-    io.mshrIO.resp.ready := ramState === sNormal && io.mshrIO.victimAvailable
+    // The FIFO head is held from refill-data capture through acceptance.
+    // Its victim requirement is registered before the data can be offered.
+    val refillNeedsWriteback = RegInit(false.B)
+    when(refillWaiting) {
+        assert(refillNeedsWriteback === (refillVictimValid && refillVictimDirty),
+            "DCache: recorded writeback requirement must match the live refill victim")
+    }
+    io.mshrIO.resp.ready := ramState === sNormal &&
+        (!refillNeedsWriteback || io.mshrIO.victimAvailable)
     val refillFire = io.mshrIO.resp.fire
     // The registered maintenance request is accepted only after S1/S2 drain.
     // ramState blocks demand traffic from the following cycle onward; feeding
     // maintenanceFire back into a current S2 response creates a false common-
     // case StoreQueue-to-wakeup timing path.
-    // Demand traffic only yields the RAM/result lanes on the refill write and
-    // synchronous restart cycles. MSHR keeps a pending refill stable while
-    // victim capacity is unavailable.
+    // Refill takes both data RAM ports. The restart cycle restores held RAM
+    // reads and reserves the result lanes for late MSHR waiters.
     val globalRamStall = ramState =/= sNormal || refillFire
     val refillS2StoreCollision = refillFire && refillS2LineMatch(0) &&
         s2Miss(0) && isStore(s2(0).req)
@@ -815,7 +823,14 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
     }
 
     val s2ResponseFire = VecInit((0 until DcacheConfig.nPorts).map { port =>
-        !channelStall(port) && s2ResponseCandidate(port)
+        // During the refill write, the synchronous data RAM output still
+        // holds the previous cycle's read. Forwarded and exceptional results
+        // do not need a RAM read at all and can also drain during restart.
+        val restartCanRespond = s2ForwardSuccess(port) || s2Exception(port)
+        val resultDataReady = ramState === sNormal ||
+            (restartActive && restartCanRespond)
+        resultDataReady && !io.mshrResultLaneBusy(port) &&
+            s2ResponseCandidate(port)
     })
     val s1DataRead = VecInit((0 until DcacheConfig.nPorts).map { port =>
         !channelStall(port) && s1Valid(port) && isLoad(s1(port).req) &&
@@ -970,7 +985,9 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         !maintenanceRespValid
 
     for (port <- 0 until DcacheConfig.nPorts) {
-        io.requestAvailable(port) := ramState === sNormal &&
+        val canCaptureEntrance = ramState === sNormal ||
+            (restartActive && !s1Valid(port))
+        io.requestAvailable(port) := canCaptureEntrance &&
             !maintenanceRespValid && !refillFire
         io.mainPp(port).req.ready := io.requestAvailable(port)
         reqFire(port) := io.mainPp(port).req.fire
@@ -989,8 +1006,8 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         )) === reqFire(port).asUInt,
             s"DCache: channel $port request must enter S1 or be Store-squashed")
         when(reqFire(port)) {
-            assert(!channelStall(port),
-                s"DCache: channel $port accepted a request during a global RAM stall")
+            assert(!channelStall(port) || (restartActive && !s1Valid(port)),
+                s"DCache: channel $port request must own the S1 tag RAM port")
             assert(!io.mainPp(port).req.bits.uncache,
                 s"DCache: channel $port received an uncache request")
             if (port == 1) {
@@ -1032,6 +1049,23 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
     )
     io.mshrIO.victimReq.bits.data := Cat(victimDataWords.reverse)
 
+    val maintenanceInvalidatesClean = maintenanceLookup &&
+        !maintenanceNeedsWriteback && maintenanceReq.invalidate
+    val maintenanceInvalidatesDirty = maintenanceVictimValid && maintenanceReq.invalidate
+    val refillSetInvalidated =
+        (maintenanceInvalidatesClean && maintenanceSelectedValidOH.orR &&
+            maintenanceIndex === refillIndex) ||
+        (maintenanceInvalidatesDirty && maintenanceTargetOH.orR &&
+            maintenanceTargetIndex === refillIndex)
+    val storeDirtiesRefillVictim = s1StoreWrite && s1StoreWriteIndex === refillIndex &&
+        (s1BaseHits(0) & refillWayOH).orR
+    // Invalidate and Store hits can change the victim while data is captured
+    // or blocked on the writeback buffer. Apply their effects on the same edge.
+    // An accepted refill clears MSHR valid, so its own metadata update need not
+    // be forwarded to this register until the next head has captured data.
+    refillNeedsWriteback := refillValidVec.andR && !refillSetInvalidated &&
+        (refillVictimDirty || storeDirtiesRefillVictim)
+
     for (way <- 0 until DcacheConfig.DcacheWay) {
         when(refillFire && refillWayOH(way)) {
             validArray(way)(refillIndex) := true.B
@@ -1042,18 +1076,13 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
             dirtyArray(way)(s1StoreWriteIndex) := true.B
         }
         when(
-            maintenanceLookup &&
-            !maintenanceNeedsWriteback &&
-            maintenanceReq.invalidate &&
-            maintenanceSelectedValidOH(way)
+            maintenanceInvalidatesClean && maintenanceSelectedValidOH(way)
         ) {
             validArray(way)(maintenanceIndex) := false.B
             dirtyArray(way)(maintenanceIndex) := false.B
         }
         when(
-            maintenanceVictimValid &&
-            maintenanceReq.invalidate &&
-            maintenanceTargetOH(way)
+            maintenanceInvalidatesDirty && maintenanceTargetOH(way)
         ) {
             validArray(way)(maintenanceTargetIndex) := false.B
             dirtyArray(way)(maintenanceTargetIndex) := false.B
@@ -1116,9 +1145,11 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         meta(way).clka := clock
         meta(way).addra := Mux(refillFire, refillIndex,
             Mux(maintenanceFire, getIndex(io.maintenanceReq.bits.paddr),
-                Mux(restartActive, getIndex(s1(0).req.paddr), getIndex(io.mainPp(0).req.bits.paddr))))
+                Mux(restartMetaRead0,
+                    getIndex(s1(0).req.paddr), getIndex(io.mainPp(0).req.bits.paddr))))
         meta(way).addrb := Mux(refillFire, refillIndex,
-            Mux(restartActive, getIndex(s1(1).req.paddr), getIndex(io.mainPp(1).req.bits.paddr)))
+            Mux(restartMetaRead1,
+                getIndex(s1(1).req.paddr), getIndex(io.mainPp(1).req.bits.paddr)))
         meta(way).dina := 0.U
         meta(way).dinb := metaWrite.asUInt
         meta(way).wea := false.B
@@ -1229,7 +1260,13 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
                 s2(port).forwardSqindexHigh := s1ForwardSqindexHigh(port)
                 s2(port).forwardCommitted := s1ForwardCommitted(port)
             }
+        }.elsewhen(s2ResponseFire(port) || loadKilled(s2(port).valid, s2(port).req)) {
+            s2(port).valid := false.B
+        }
 
+        // A free S1 tag port can accept a lookup while the separate data RAM
+        // ports and result lanes are restoring older requests.
+        when(!channelStall(port) || enterS1(port)) {
             s1(port).valid := enterS1(port)
             when(enterS1(port)) {
                 s1(port).req := io.mainPp(port).req.bits
@@ -1241,19 +1278,14 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
                 s1ForwardBoundaryOH(port) := io.mainPp(port).req.bits.sqindex
                 s1ForwardBoundaryHigh(port) := io.mainPp(port).req.bits.sqindexHigh
             }
-        }.otherwise {
-            when(loadKilled(s1(port).valid, s1(port).req)) {
-                s1(port).valid := false.B
-            }
-            when(loadKilled(s2(port).valid, s2(port).req)) {
-                s2(port).valid := false.B
-            }
+        }.elsewhen(loadKilled(s1(port).valid, s1(port).req)) {
+            s1(port).valid := false.B
         }
 
         // Loads still consume the corrected S2 hit result after a refill.
         // Store hits are final in S1, so reclassifying their retained S2 copy
         // can enqueue an already-completed Store into the MSHR a second time.
-        when(refillFire && s2Valid(port) && isLoad(s2(port).req)) {
+        when(refillFire && s2Valid(port) && isLoad(s2(port).req) && !s2ResponseFire(port)) {
             when(refillS2LineMatch(port)) {
                 s2(port).hits := refillWayOH
             }.elsewhen(refillS2VictimMatch(port)) {
@@ -1281,7 +1313,7 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         val selectedWord = Mux(s2ForwardSuccess(port),
             s2(port).forwardData,
             alignedCacheWord)
-        io.mainPp(port).resp.valid := !globalRamStall && s2ResponseCandidate(port)
+        io.mainPp(port).resp.valid := s2ResponseFire(port)
         io.mainPp(port).resp.bits.inst := s2(port).req
         io.mainPp(port).resp.bits.vaddr := s2(port).req.pc
         io.mainPp(port).resp.bits.paddr := s2(port).req.paddr

@@ -100,3 +100,34 @@ Load recovery 等关键行为。
 
 完整 ChipLab 功能、性能、综合实现和 bitstream 流程依赖外部 ChipLab 工程，
 不包含在本仓库中。
+
+### Cache 时序实验
+
+本实验合并 Store miss，分开控制 refill 期间的请求入口和结果返回通道，并在
+MSHR 捕获数据的已有周期提前计算替换行是否需要写回。refill 握手保持原有周期。
+
+#### FPGA 综合与布局布线
+
+器件为 `xc7a200tfbg676-2`，使用 Vivado 2023.2 和原 ChipLab 工程的综合与实现策略，
+CPU、SoC、DDR 参考时钟分别约束为 95.05、100、200 MHz。
+
+| 全片时序 | Setup WNS | Setup 违例端点 | Hold WHS | Hold 违例端点 |
+| --- | ---: | ---: | ---: | ---: |
+| 综合后 | +0.252 ns | 0 | −0.806 ns | 233 |
+| 常规布局布线后 | +0.104 ns | 0 | +0.036 ns | 0 |
+
+108,342 条需布线网络全部完成，布线错误为 0。全片占用 76,888 个 LUT、
+48,372 个寄存器、57 个 BRAM Tile 和 4 个 DSP。**本实验尚未实际烧录上板，
+也没有实板性能数据。** FPGA 结果来自 Vivado 布线后的静态时序分析。
+
+#### ChipLab 仿真性能
+
+Verilator 运行 ChipLab 带延迟的 SRAM 性能仿真。各版本使用相同发布包镜像、
+相同 CPU/SoC 仿真时钟和 CR0 测量区间。19 项用例全部通过（本轮跳过
+`stringsearch`）。每项的 CPU 周期、SoC 周期和退休指令数均与首次
+Cache 组合版相同，IPC 几何平均比为 **1.000000×**。相对首次公开提交
+`d34dae6`，IPC 几何平均比为 **1.111428×（提升约 11.14%）**。
+
+运行 `sbt 'runMain CPUSTC.GenerateChipLabTop single'` 可生成参测顶层 RTL。
+`generated/chiplab-single/CPU.sv` 的 SHA-256 为
+`3854f0dc07e40a2432966a31e7ecb83bd5a9067df71789cbda01c0e523de14de`。
