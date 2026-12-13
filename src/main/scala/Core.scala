@@ -16,7 +16,7 @@ import CPUSTC.config.WritebackConfig._
 import CPUSTC.backend.control.PipelineRedirect
 import CPUSTC.decode.Decode
 import CPUSTC.frontend.Frontend
-import CPUSTC.predict.BPU
+import CPUSTC.predict.{BPU, BpuMode, LocalBPU}
 import CPUSTC.perf.CorePerformanceMonitor
 import CPUSTC.backend.rob.RobCommitEntry
 import CPUSTC.backend.execute.CounterDebugEvent
@@ -67,7 +67,8 @@ class CPUSTCore(
     perfMeasurementPcs: Option[(BigInt, BigInt)] = None,
     perfMeasurementByTimer: Boolean = false,
     perfMeasurementPcInstrs: Option[((BigInt, BigInt), (BigInt, BigInt))] = None,
-    memSysConfig: MemSysConfig = MemSysConfig()
+    memSysConfig: MemSysConfig = MemSysConfig(),
+    bpuMode: BpuMode = BpuMode.Static
 ) extends Module {
     require(maxCommitPerCycle > 0 && maxCommitPerCycle <= ncmt)
     require(
@@ -84,6 +85,7 @@ class CPUSTCore(
     require(nstq == StoreQueueConfig.length)
 
     val frontend = Module(new Frontend(
+        bpuMode = bpuMode,
         enablePerfCounters = enablePerfCounters,
         useBlackBoxRam = useBlackBoxRam
     ))
@@ -216,12 +218,65 @@ class CPUSTCore(
     io.loadDebug := backend.io.loadDebug
     io.npc           := frontend.io.npc
 
-    // Static predecode only. Never backpressure the IFU or FTQ for
-    // prediction, and never supply prediction or tagged history responses.
-    frontend.io.bpu.req.ready := true.B
-    frontend.io.bpu.resp := 0.U.asTypeOf(frontend.io.bpu.resp)
-    frontend.io.bpu.auxResp := 0.U.asTypeOf(frontend.io.bpu.auxResp)
-    frontend.io.bpuTrain.ready := true.B
+    if (bpuMode == BpuMode.Static) {
+        // Static predecode only. Never backpressure the IFU or FTQ for
+        // prediction, and never supply prediction or tagged history responses.
+        frontend.io.bpu.req.ready := true.B
+        frontend.io.bpu.resp := 0.U.asTypeOf(frontend.io.bpu.resp)
+        frontend.io.bpu.auxResp := 0.U.asTypeOf(frontend.io.bpu.auxResp)
+        frontend.io.bpuTrain.ready := true.B
+    } else {
+        val predictor = bpuMode match {
+            case BpuMode.D0 => Module(new BPU(useBlackBoxRam)).io
+            case BpuMode.D1 => Module(new BPU(useBlackBoxRam, localFastOnly = true)).io
+            case BpuMode.D2 =>
+                val d2 = Module(new BPU(useBlackBoxRam, localFastOnly = true, parallelIndex = true))
+                d2.indexRequest.get := frontend.indexRequest.get
+                d2.io
+            case BpuMode.L0 | BpuMode.R1 | BpuMode.N1 => Module(new LocalBPU(useBlackBoxRam)).io
+            case BpuMode.Static => throw new IllegalStateException("static mode has no BPU")
+        }
+        predictor.ifu.req.valid := frontend.io.bpu.req.valid
+        predictor.ifu.req.bits  := frontend.io.bpu.req.bits
+        frontend.io.bpu.req.ready := predictor.ifu.req.ready
+
+        frontend.io.bpu.resp.valid   := predictor.ifu.resp.valid
+        frontend.io.bpu.resp.bits.pc := predictor.ifu.resp.bits.pc
+        frontend.io.bpu.resp.bits.lookupId := predictor.ifu.resp.bits.lookupId
+        frontend.io.bpu.resp.bits.history := predictor.ifu.resp.bits.history
+        frontend.io.bpu.resp.bits.longHistory :=
+            predictor.ifu.resp.bits.longHistory
+        for (i <- 0 until nfch) {
+            frontend.io.bpu.resp.bits.taken(i)     := predictor.ifu.resp.bits.taken(i)
+            frontend.io.bpu.resp.bits.pretarget(i) := predictor.ifu.resp.bits.pretarget(i)
+            frontend.io.bpu.resp.bits.predType(i)  := predictor.ifu.resp.bits.predType(i)
+            frontend.io.bpu.resp.bits.btbMeta(i)   := predictor.ifu.resp.bits.btbMeta(i)
+        }
+        frontend.io.bpu.auxResp := predictor.ifu.auxResp
+        predictor.ifu.kill := frontend.io.icache.flush
+
+        predictor.pd.isBr         := frontend.io.bpuPredecode.brMask.asBools
+        predictor.pd.jumpEn       := frontend.io.bpuPredecode.takenMask.asBools
+        predictor.pd.baseIsBr     := frontend.io.bpuPredecode.baseBrMask.asBools
+        predictor.pd.baseJumpEn   := frontend.io.bpuPredecode.baseTakenMask.asBools
+        predictor.pd.predType     := frontend.io.bpuPredecode.rasType
+        predictor.pd.pc           := frontend.io.bpuPredecode.rasPc
+        predictor.pd.history      := frontend.io.bpuPredecode.history
+        predictor.pd.longHistory  := frontend.io.bpuPredecode.longHistory
+        predictor.pd.historyRepair := frontend.io.bpuPredecode.historyRepair
+        predictor.pd.baseHistoryRepair :=
+            frontend.io.bpuPredecode.baseHistoryRepair
+        predictor.pd.deferredHistoryRepair :=
+            frontend.io.bpuPredecode.deferredHistoryRepair
+        predictor.pd.targetOnlyRepair := frontend.io.bpuPredecode.targetOnlyRepair
+        predictor.pd.flush        := frontend.io.bpuPredecode.repair
+        predictor.pdStall         := !frontend.io.bpuPredecode.valid
+
+        predictor.cmt.train <> frontend.io.bpuTrain
+        predictor.cmt.flush := backend.io.redirect.valid
+        predictor.cmt.historyRecovery := frontend.io.bpuHistoryRecovery
+        predictor.cmt.longHistoryRecovery := frontend.io.bpuLongHistoryRecovery
+    }
 
     memory.io.icache.req.valid   := frontend.io.icache.req.valid
     memory.io.icache.req.bits.pc := frontend.io.icache.req.bits.pc

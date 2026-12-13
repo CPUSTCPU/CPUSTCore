@@ -87,28 +87,12 @@ class BTBMiniIO extends Bundle {
     val ras = Flipped(new RASBTBMiniIO)
 }
 
-abstract class BTBMiniBase extends Module {
-    val io = IO(new BTBMiniIO)
-}
-
-class BTBMini(useBlackBoxRam: Boolean = false) extends BTBMiniBase {
-    private val historyTagWidth = 12
-    private val tagHighWidth = tagWidth - historyTagWidth
-    private val entryWidth = tagHighWidth + historyTagWidth + 30 + 2 + 3 + 1 + 1 + 1
-    private val entryDepth = way * sizePerBank
-    private val entryIndexWidth = log2Ceil(entryDepth)
+private[predict] object BtbRowIndex {
+    val entryIndexWidth = log2Ceil(way * sizePerBank)
     private val blockPcWidth = 32 - (bankWidth + 2)
-
-    require(nfch == (1 << bankWidth))
-    require(way == 2)
-    require(isPow2(sizePerBank))
-    require(isPow2(entryDepth))
-    require(addrWidth == bankWidth + log2Ceil(sizePerBank))
-    require(tagHighWidth > 0 && tagHighWidth <= historyTagWidth)
-
     // Fold every block-PC bit into the physical RAM index. This preserves the
     // original five-bit mapping at 32 entries and scales with larger tables.
-    private def fetchIndex(pc: UInt): UInt = {
+    def fetchIndex(pc: UInt): UInt = {
         val blockPc = pc(31, bankWidth + 2)
         val chunks = (0 until blockPcWidth by entryIndexWidth).map { low =>
             val high = math.min(low + entryIndexWidth - 1, blockPcWidth - 1)
@@ -121,6 +105,59 @@ class BTBMini(useBlackBoxRam: Boolean = false) extends BTBMiniBase {
         }
         chunks.reduce(_ ^ _)
     }
+}
+
+class BtbIndexRequest extends Bundle {
+    val useEarly = Bool()
+    val fallbackPc = UInt(32.W)
+}
+
+// D2 moves only the address XORs ahead of the four-slot select. Return and
+// ordinary targets fold in parallel while the exact tag match is evaluated.
+class PrefoldedBtbIndex extends Module {
+    import BtbRowIndex._
+    val io = IO(new Bundle {
+        val request = Input(new BtbIndexRequest)
+        val firstTaken = Input(UInt(nfch.W))
+        val targets = Input(Vec(nfch, UInt(32.W)))
+        val isReturn = Input(Vec(nfch, Bool()))
+        val returnPc = Input(UInt(32.W))
+        val index = Output(UInt(entryIndexWidth.W))
+    })
+
+    val returnIndex = fetchIndex(io.returnPc)
+    val candidates = (0 until nfch).map { i =>
+        Mux(io.isReturn(i), returnIndex, fetchIndex(io.targets(i)))
+    }
+    io.index := Mux(io.request.useEarly,
+        Mux1H(io.firstTaken, candidates), fetchIndex(io.request.fallbackPc))
+}
+
+abstract class BTBMiniBase(parallelIndex: Boolean = false) extends Module {
+    val indexOverride = if (parallelIndex) {
+        Some(IO(Input(UInt(BtbRowIndex.entryIndexWidth.W))))
+    } else None
+    val io = IO(new BTBMiniIO)
+}
+
+class BTBMini(
+    useBlackBoxRam: Boolean = false,
+    parallelIndex: Boolean = false
+) extends BTBMiniBase(parallelIndex) {
+    private val historyTagWidth = 12
+    private val tagHighWidth = tagWidth - historyTagWidth
+    private val entryWidth = tagHighWidth + historyTagWidth + 30 + 2 + 3 + 1 + 1 + 1
+    private val entryDepth = way * sizePerBank
+    private val entryIndexWidth = log2Ceil(entryDepth)
+    import BtbRowIndex.fetchIndex
+
+    require(nfch == (1 << bankWidth))
+    require(way == 2)
+    require(isPow2(sizePerBank))
+    require(isPow2(entryDepth))
+    require(addrWidth == bankWidth + log2Ceil(sizePerBank))
+    require(tagHighWidth > 0 && tagHighWidth <= historyTagWidth)
+
     private def fetchTag(pc: UInt): UInt = pc(31, addrWidth + 2)
     private def tagHigh(tag: UInt): UInt =
         tag(tagWidth - 1, historyTagWidth)
@@ -144,7 +181,7 @@ class BTBMini(useBlackBoxRam: Boolean = false) extends BTBMiniBase {
         }
     }
 
-    val readIndex = fetchIndex(io.bpu.pc)
+    val readIndex = indexOverride.getOrElse(fetchIndex(io.bpu.pc))
     val readTag = fetchTag(io.bpu.pc)
     val readTagHighReg = RegNext(tagHigh(readTag))
     val readHistoryTagReg = RegNext(historyTag(readTag))

@@ -12,6 +12,9 @@ import CPUSTC.backend.control.{PipelineRedirect, RedirectKind}
 import CPUSTC.perf.FrontendPerfEvents
 import CPUSTC.predict.{
     AdvancedPredictorConfig,
+    BpuMode,
+    BtbIndexRequest,
+    NextBlockBPU,
     AdvancedPredictorPacketMeta,
     BPUTrainUpdate
 }
@@ -91,8 +94,14 @@ class FetchPacketBuffer extends Module {
 
 class Frontend(
     enablePerfCounters: Boolean = false,
-    useBlackBoxRam: Boolean = false
+    useBlackBoxRam: Boolean = false,
+    bpuMode: BpuMode = BpuMode.Static
 ) extends Module {
+    private val registeredPrediction = bpuMode == BpuMode.R1
+    private val nextBlock = bpuMode == BpuMode.N1
+    val indexRequest = if (bpuMode == BpuMode.D2) Some(IO(Output(new BtbIndexRequest))) else None
+    override def desiredName: String =
+        if (bpuMode == BpuMode.R1) "RegisteredPredictionFrontend" else "Frontend"
     val io = IO(new FrontendIO(enablePerfCounters))
 
     private val fetchBytes = nfch * 4
@@ -114,9 +123,11 @@ class Frontend(
     }
 
     val npc  = Module(new NPC)
-    val ifu  = Module(new InstructionFetchUnit(useBlackBoxRam))
+    val ifu  = Module(new InstructionFetchUnit(useBlackBoxRam, nextBlock))
     val ibuf = Module(new InstructionBuffer(useBlackBoxRam))
-    val ftq  = Module(new FetchTargetQueue(useBlackBoxRam))
+    val ftq  = Module(new FetchTargetQueue(useBlackBoxRam,
+        hasHistory = Set[BpuMode](BpuMode.D0, BpuMode.D1, BpuMode.D2).contains(bpuMode),
+        nextBlock = nextBlock))
 
     val pc = RegInit((0x1c000000L - 4 * nfch).U(32.W))
 
@@ -174,10 +185,13 @@ class Frontend(
     }.elsewhen(lateRedirect) {
         redirectTargetPending := true.B
     }.elsewhen(earlyRedirect) {
-        // A ready IFU has already issued the target selected by this early
-        // redirect. Only retain the target when that request was blocked.
-        redirectTargetPending := !ifu.io.npc.ready
-    }.elsewhen(redirectTargetPending && ifu.io.npc.ready) {
+        // R1 suppresses the younger request and captures the PC/mask in NPC.
+        // In bypass mode a ready IFU has already accepted the target.
+        redirectTargetPending := (if (nextBlock) {
+            !(ifu.io.npc.valid && ifu.io.npc.ready)
+        } else if (registeredPrediction) true.B else !ifu.io.npc.ready)
+    }.elsewhen(redirectTargetPending && ifu.io.npc.ready &&
+        (if (registeredPrediction || nextBlock) ifu.io.npc.valid else true.B)) {
         redirectTargetPending := false.B
     }
 
@@ -194,7 +208,7 @@ class Frontend(
 
     // A late predecode repair updates NPC state at the clock edge and flushes
     // the current IFU packet. It must not feed the same cycle's BPU request
-    // address. Early BPU predictions retain their zero-bubble bypass.
+    // address. D0, D1, D2 and L0 forward the early target in the same cycle.
     val holdRequest =
         redirectTargetPending ||
         fetchFaultActive ||
@@ -206,26 +220,90 @@ class Frontend(
         npc.io.pc.currentMask.asUInt,
         fullFetchMask
     )
-    val earlyRequestPc = alignFetchBlock(ifu.io.earlyRedirect.bits)
-    val earlyRequestMask = genRedirectMask(ifu.io.earlyRedirect.bits)
     val pipelineRequestPc = alignFetchBlock(io.redirect.bits.target)
     val pipelineRequestMask = genRedirectMask(io.redirect.bits.target)
 
-    ifu.io.npc.valid :=
+    val requestAllowed =
         !io.idle &&
         !fetchFaultActive &&
         !fetchFaultPending &&
         !redirectMisaligned
-    ifu.io.npc.req.pc := Mux(
-        pipelineFlush,
-        pipelineRequestPc,
-        Mux(rawEarlyRedirect, earlyRequestPc, baseRequestPc)
-    )
-    ifu.io.npc.req.mask := Mux(
-        pipelineFlush,
-        pipelineRequestMask,
-        Mux(rawEarlyRedirect, earlyRequestMask, baseRequestMask)
-    )
+    if (nextBlock) {
+        val nextBlockBPU = Module(new NextBlockBPU(useBlackBoxRam))
+        nextBlockBPU.io.lookup.valid := ifu.io.bpu.req.fire
+        nextBlockBPU.io.lookup.bits := ifu.io.bpu.req.bits
+        nextBlockBPU.io.train.valid := ftq.io.train.fire && ftq.io.train.bits.btb.valid
+        nextBlockBPU.io.train.bits := ftq.io.train.bits.btb.bits
+        nextBlockBPU.io.trainEntryMask := ftq.io.trainEntryMask.get
+        val fast = nextBlockBPU.io.resp
+        ifu.io.fast.get := fast
+
+        // The four-slot BTB can suppress a sequential fire on a fast miss,
+        // but never drives the address inputs of this cycle's lookups.
+        ifu.io.npc.valid := requestAllowed && (fast.valid || !rawEarlyRedirect)
+        ifu.io.npc.req.pc := Mux(pipelineFlush, pipelineRequestPc,
+            Mux(fast.valid, alignFetchBlock(fast.bits.target), baseRequestPc))
+        ifu.io.npc.req.mask := Mux(pipelineFlush, pipelineRequestMask,
+            Mux(fast.valid, genRedirectMask(fast.bits.target), baseRequestMask))
+
+        when (earlyRedirect && !fast.valid) {
+            assert(!ifu.io.icache.req.fire && !ifu.io.bpu.req.fire)
+        }
+        when (earlyRedirect && fast.valid && ifu.io.icache.req.fire) {
+            assert(ifu.io.npc.req.pc === alignFetchBlock(frontendRedirectTarget))
+            assert(ifu.io.npc.req.mask === genRedirectMask(frontendRedirectTarget))
+        }
+        val retained = frontendRedirect && !pipelineFlush && !ifu.io.icache.req.fire
+        val saved = RegEnable(frontendRedirectTarget, retained)
+        when (RegNext(retained, false.B) && !pipelineFlush) {
+            assert(redirectTargetPending)
+            assert(ifu.io.npc.req.pc === alignFetchBlock(saved))
+            assert(ifu.io.npc.req.mask === genRedirectMask(saved))
+        }
+        val stalled = redirectTargetPending && !pipelineFlush && !frontendRedirect &&
+            !ifu.io.icache.req.fire
+        val held = RegEnable(ifu.io.npc.req, stalled)
+        when (RegNext(stalled, false.B) && !pipelineFlush) {
+            assert(redirectTargetPending && ifu.io.npc.req.asUInt === held.asUInt)
+        }
+    } else if (registeredPrediction) {
+        // No path from the selected BTB target to the next request address.
+        // The IFU suppresses early redirects during a backend/repair flush.
+        ifu.io.npc.valid := requestAllowed && !rawEarlyRedirect
+        ifu.io.npc.req.pc := Mux(pipelineFlush, pipelineRequestPc, baseRequestPc)
+        ifu.io.npc.req.mask := Mux(pipelineFlush, pipelineRequestMask, baseRequestMask)
+        when (earlyRedirect) {
+            assert(!ifu.io.icache.req.fire && !ifu.io.bpu.req.fire)
+        }
+        val checkPending = RegNext(frontendRedirect && !pipelineFlush, false.B)
+        val savedTarget = RegEnable(frontendRedirectTarget, frontendRedirect)
+        when (checkPending && !pipelineFlush) {
+            assert(redirectTargetPending)
+            assert(ifu.io.npc.req.pc === alignFetchBlock(savedTarget))
+            assert(ifu.io.npc.req.mask === genRedirectMask(savedTarget))
+        }
+        val stalled = redirectTargetPending && !pipelineFlush && !frontendRedirect &&
+            !(ifu.io.npc.valid && ifu.io.npc.ready)
+        val heldReq = RegEnable(ifu.io.npc.req, stalled)
+        when (RegNext(stalled, false.B) && !pipelineFlush) {
+            assert(redirectTargetPending && ifu.io.npc.req.asUInt === heldReq.asUInt)
+        }
+    } else {
+        // D2 folds the nonpredicted path independently of the early target.
+        indexRequest.foreach { req =>
+            req.useEarly := !pipelineFlush && rawEarlyRedirect
+            req.fallbackPc := Mux(pipelineFlush, pipelineRequestPc, baseRequestPc)
+        }
+        val earlyRequestPc = alignFetchBlock(ifu.io.earlyRedirect.bits)
+        val earlyRequestMask = genRedirectMask(ifu.io.earlyRedirect.bits)
+        ifu.io.npc.valid := requestAllowed
+        ifu.io.npc.req.pc := Mux(
+            pipelineFlush, pipelineRequestPc, Mux(rawEarlyRedirect, earlyRequestPc, baseRequestPc)
+        )
+        ifu.io.npc.req.mask := Mux(
+            pipelineFlush, pipelineRequestMask, Mux(rawEarlyRedirect, earlyRequestMask, baseRequestMask)
+        )
+    }
 
     io.icache <> ifu.io.icache
     io.bpu    <> ifu.io.bpu
@@ -281,7 +359,12 @@ class Frontend(
 
     ftq.io.enq.valid := packetBuffer.io.deq.valid && ibuf.io.enq.ready
     ftq.io.enq.bits  := packetOutBits
-    ftq.io.enqPredictorMeta := packetBuffer.io.deq.bits.predictor
+    // Local-counter variants train only the packet BTB fields.
+    if (bpuMode != BpuMode.L0 && bpuMode != BpuMode.R1 && !nextBlock) {
+        ftq.io.enqPredictorMeta := packetBuffer.io.deq.bits.predictor
+    } else {
+        ftq.io.enqPredictorMeta := 0.U.asTypeOf(ftq.io.enqPredictorMeta)
+    }
 
     val faultCaptureFire =
         packetBuffer.io.enq.fire && packetBuffer.io.enq.bits.fault

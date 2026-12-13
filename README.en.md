@@ -23,7 +23,7 @@ Design resources: [design report](docs/design.pdf) · [editable architecture dia
 | | |
 | --- | --- |
 | **Wide out-of-order backend** | Three integer and two memory issue ports, a 33-entry ROB, branch recovery, and precise exceptions. |
-| **Static branch prediction** | Conditional branches use backward-taken, forward-not-taken prediction. Predecode handles B and BL, and the backend resolves JIRL. |
+| **Static branch prediction by default** | Conditional branches use backward-taken, forward-not-taken prediction. Predecode handles B and BL, and the backend resolves JIRL. |
 | **Non-blocking memory system** | Load replay, store forwarding, four MSHRs, two writeback buffers, and an optional unified L2 decouple misses from the pipeline. |
 | **FPGA-oriented storage** | An LVT physical register file, banked queues, and Xilinx RAM wrappers reduce the cost of multi-port storage and high-fanout paths. |
 
@@ -37,7 +37,7 @@ Design resources: [design report](docs/design.pdf) · [editable architecture dia
 | ROB / physical registers | 33 / 64 entries |
 | IntIQ / MemIQ | 9 / 6 entries |
 | Load Queue / Store Queue | 10 / 8 entries |
-| Branch prediction | Static prediction with the dynamic BPU disabled |
+| Branch prediction | Static by default, with selectable dynamic predictors |
 | L1 instruction cache | 16 KiB, 4-way, 64-byte lines |
 | L1 data cache | 8 KiB, 2-way, two request ports, 64-byte lines |
 | L2 cache | 64 KiB, 4-way by default; optional at elaboration time |
@@ -102,6 +102,13 @@ common `CPUSTC.*` top-level package.
 
 The complete ChipLab functional, performance, implementation, and bitstream
 flow depends on an external ChipLab project and is not included here.
+
+### Dynamic prediction and BTB indexing (D1 and D2)
+
+D1 uses local BTB counters for fast direction prediction and retains MiniTAGE and the RAS.
+D2 computes BTB indices for candidate targets in parallel. Pass `d1` or `d2` as in
+`sbt 'runMain CPUSTC.GenerateChipLabTop single d2'`. Both passed 19 delayed SRAM tests.
+Routed WNS at 100 MHz was −0.054 ns for D1 and −0.187 ns for D2. Both missed timing.
 
 ### Static baseline (`07-pack`)
 

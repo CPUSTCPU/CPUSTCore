@@ -1,5 +1,7 @@
 package CPUSTC
 
+import CPUSTC.predict.BpuMode
+
 import chisel3._
 import chisel3.util._
 import _root_.circt.stage.ChiselStage
@@ -136,7 +138,8 @@ class CPU(
     perfMeasurementPcs: Option[(BigInt, BigInt)] = None,
     perfMeasurementByTimer: Boolean = false,
     perfMeasurementPcInstrs: Option[((BigInt, BigInt), (BigInt, BigInt))] = None,
-    memSysConfig: MemSysConfig = MemSysConfig()
+    memSysConfig: MemSysConfig = MemSysConfig(),
+    bpuMode: BpuMode = BpuMode.Static
 ) extends Module {
     val io = IO(new SimTopIO)
 
@@ -148,7 +151,8 @@ class CPU(
         perfMeasurementPcs = perfMeasurementPcs,
         perfMeasurementByTimer = perfMeasurementByTimer,
         perfMeasurementPcInstrs = perfMeasurementPcInstrs,
-        memSysConfig = memSysConfig
+        memSysConfig = memSysConfig,
+        bpuMode = bpuMode
     ))
 
     core.io.hardRedirect.valid := false.B
@@ -473,8 +477,9 @@ private[CPUSTC] object ChipLabTopGenerator {
         }
     }
 
-    def cpu(): CPU = {
+    def cpu(mode: BpuMode = BpuMode.Static): CPU = {
         new CPU(
+            bpuMode = mode,
             maxCommitPerCycle = 3,
             useBlackBoxRam = true,
             enablePerfCounters = false
@@ -508,18 +513,20 @@ private[CPUSTC] object ChipLabTopGenerator {
 object GenerateChipLabTop extends App {
     import ChipLabTopGenerator._
 
-    layoutFromArgs(args.toSeq) match {
+    require(args.length <= 2, "Usage: GenerateChipLabTop [single|split] [static|d0|d1|d2|l0|r1|n1]")
+    val mode = BpuMode.parse(args.lift(1).getOrElse("static"))
+    layoutFromArgs(args.take(1).toSeq) match {
         case SingleFile =>
             val output = Paths.get("generated/chiplab-single/CPU.sv")
             ChiselStage.emitSystemVerilogFile(
-                cpu(),
+                cpu(mode),
                 args = Array("--target-dir", "generated/chiplab-single"),
                 firtoolOpts = commonFirtoolOptions
             )
             removeBlackBoxResourceList(output)
         case SplitModules =>
             ChiselStage.emitSystemVerilog(
-                cpu(),
+                cpu(mode),
                 firtoolOpts = commonFirtoolOptions ++ Array(
                     "--split-verilog",
                     "-o=generated/chiplab"

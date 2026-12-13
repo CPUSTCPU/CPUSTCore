@@ -14,6 +14,7 @@ import CPUSTC.predict.{
     AdvancedPredictorConfig,
     AdvancedPredictorPacketMeta,
     BtbPredictionMeta,
+    NextBlockCandidate,
     MiniTageChooserConfig
 }
 
@@ -94,7 +95,8 @@ class IFUToBPUIO extends Bundle {
     val auxResp = Flipped(Valid(new AdvancedPredictorAuxResp))
 }
 
-class IFUMeta extends Bundle {
+class IFUMeta(nextBlock: Boolean = false) extends Bundle {
+    val fast = if (nextBlock) Some(Valid(new NextBlockCandidate)) else None
     val pc        = UInt(32.W)
     val mask      = UInt(nfch.W)
     val predValid = Bool()
@@ -120,7 +122,8 @@ class BpuPredecodeUpdate extends Bundle {
     val repair    = Bool()
 }
 
-class InstructionFetchUnitIO extends Bundle {
+class InstructionFetchUnitIO(nextBlock: Boolean = false) extends Bundle {
+    val fast = if (nextBlock) Some(Flipped(Valid(new NextBlockCandidate))) else None
     val flush = Input(Bool())
     val redirectRequest = Input(Bool())
 
@@ -136,11 +139,11 @@ class InstructionFetchUnitIO extends Bundle {
     val localICacheFlush = Output(Bool())
 }
 
-class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
-    val io = IO(new InstructionFetchUnitIO)
+class InstructionFetchUnit(useBlackBoxRam: Boolean = false, nextBlock: Boolean = false) extends Module {
+    val io = IO(new InstructionFetchUnitIO(nextBlock))
 
     val metaValid = RegInit(VecInit(Seq.fill(icacheLatency)(false.B)))
-    val metaPipe  = RegInit(VecInit(Seq.fill(icacheLatency)(0.U.asTypeOf(new IFUMeta))))
+    val metaPipe  = RegInit(VecInit(Seq.fill(icacheLatency)(0.U.asTypeOf(new IFUMeta(nextBlock)))))
     val predictorAuxValid = RegInit(
         VecInit(Seq.fill(icacheLatency)(false.B))
     )
@@ -228,14 +231,20 @@ class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
     })
     val earlyRedirectIdx = PriorityEncoder(earlyRedirectVec.asUInt)
 
-    // The BPU response belongs to metaPipe(0). Frontend redirects NPC
-    // combinationally, so this cycle's request is the predicted target rather
-    // than a younger sequential packet.
-    earlyRedirectRaw :=
-        stage0PredHit &&
-        earlyRedirectVec.asUInt.orR &&
-        !pipeFlush
-    earlyRedirectTarget := io.bpu.resp.bits.pretarget(earlyRedirectIdx).bits
+    // The BPU response belongs to metaPipe(0). Frontend either bypasses
+    // the predicted target or defers it while suppressing the sequential request.
+    val slowTarget = io.bpu.resp.bits.pretarget(earlyRedirectIdx).bits
+    if (nextBlock) {
+        val fast = io.fast.get
+        earlyRedirectRaw := stage0PredHit && (fast.valid || earlyRedirectVec.asUInt.orR) && !pipeFlush
+        earlyRedirectTarget := Mux(fast.valid, fast.bits.target, slowTarget)
+        when (fast.valid && !pipeFlush) {
+            assert(stage0PredHit && metaPipe(0).mask(fast.bits.slot))
+        }
+    } else {
+        earlyRedirectRaw := stage0PredHit && earlyRedirectVec.asUInt.orR && !pipeFlush
+        earlyRedirectTarget := slowTarget
+    }
 
     // Keep the early prediction independent of a simultaneous late repair.
     // Frontend gives the repair priority for state recovery, while pipeFlush
@@ -248,6 +257,9 @@ class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
         stage0WithPred.predValid := true.B
         stage0WithPred.pred      := io.bpu.resp.bits
         stage0WithPred.predRedirected := earlyRedirectRaw
+        // Save what actually steered fetch separately from the original
+        // per-slot predictions. It travels with the packet through any stalls.
+        stage0WithPred.fast.foreach(_ := io.fast.get)
     }
 
     when (pipeFlush) {
@@ -404,11 +416,17 @@ class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
     val predictedRedirectValid = predictedRedirectVec.asUInt.orR
     val predictedRedirectIdx = PriorityEncoder(predictedRedirectVec.asUInt)
     val predictedRedirectTarget = pred.pretarget(predictedRedirectIdx).bits
-    val predictedPathMatches =
+    val slowPathMatches =
         redirectValid &&
         predictedRedirectValid &&
         redirectIdx === predictedRedirectIdx &&
         actualRedirectTarget === predictedRedirectTarget
+    val predictedPathMatches = if (nextBlock) {
+        val fast = respMeta.fast.get
+        val fastPathMatches = redirectValid && redirectIdx === fast.bits.slot &&
+            actualRedirectTarget === fast.bits.target
+        Mux(respMeta.predValid && fast.valid, fastPathMatches, slowPathMatches)
+    } else slowPathMatches
     val baseSelPredecode = predecode(baseRedirectIdx)
     val baseSelPredTarget = pred.pretarget(baseRedirectIdx)
     val baseActualRedirectTarget = Mux(
@@ -429,6 +447,14 @@ class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
         !predictedPathMatches,
         redirectValid
     )
+    if (nextBlock) {
+        val fast = respMeta.fast.get
+        when (normalFetchFire && respMeta.predValid && fast.valid) {
+            assert(respMeta.predRedirected)
+            assert(needsLateRedirect === (!redirectValid || redirectIdx =/= fast.bits.slot ||
+                actualRedirectTarget =/= fast.bits.target))
+        }
+    }
     val sequentialTarget = respMeta.pc + (nfch * 4).U
     detectedRedirectTarget := Mux(redirectValid, actualRedirectTarget, sequentialTarget)
     detectedLateRedirect :=
@@ -627,7 +653,7 @@ class InstructionFetchUnit(useBlackBoxRam: Boolean = false) extends Module {
 
     when(io.earlyRedirect.valid) {
         assert(stage0PredHit)
-        assert(earlyRedirectVec.asUInt.orR)
+        assert(earlyRedirectVec.asUInt.orR || io.fast.map(_.valid).getOrElse(false.B))
     }
     when(io.redirectRequest) {
         assert(io.flush)

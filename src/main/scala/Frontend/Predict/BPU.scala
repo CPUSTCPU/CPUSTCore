@@ -81,11 +81,17 @@ class BPUIO extends Bundle {
 }
 
 /* -------- BPU: BTB-local direction + RAS, fixed 1-cycle response -------- */
-class BPU(useBlackBoxRam: Boolean = false) extends Module {
+class BPU(
+    useBlackBoxRam: Boolean = false,
+    localFastOnly: Boolean = false,
+    parallelIndex: Boolean = false
+) extends Module {
+    require(!parallelIndex || (localFastOnly && useRamBtb))
+    val indexRequest = if (parallelIndex) Some(IO(Input(new BtbIndexRequest))) else None
     val io = IO(new BPUIO)
 
     val btbM: BTBMiniBase = if (useRamBtb) {
-        Module(new BTBMini(useBlackBoxRam))
+        Module(new BTBMini(useBlackBoxRam, parallelIndex))
     } else {
         Module(new LegacyBTBMini)
     }
@@ -189,7 +195,13 @@ class BPU(useBlackBoxRam: Boolean = false) extends Module {
     val s2JumpCandRaw = Wire(Vec(nfch, Bool()))
     val s2BtbMeta = Wire(Vec(nfch, new BtbPredictionMeta))
     val s2FastDirection = Wire(Vec(nfch, Bool()))
-    if (agreeEnabled) {
+    // D1 only changes the fast direction. MiniTAGE still trains its chooser
+    // against the direction that was actually used for the request.
+    if (localFastOnly) {
+        s2JumpCandRaw := s2BtbJumpCandRaw
+        s2BtbMeta := s2BtbMetaRaw
+        s2FastDirection := s2RawLocalCtrMsb
+    } else if (agreeEnabled) {
         val agree = Module(new Agree(useBlackBoxRam))
         agree.io.pc := s1PC
         agree.io.history := predictorLookupHistory
@@ -604,6 +616,22 @@ class BPU(useBlackBoxRam: Boolean = false) extends Module {
 
     /* RAS: speculative push / pop at stage 2, driven by s2-aligned predType */
     val exactFirstTaken = PriorityEncoderOH(exactTaken.asUInt)
+    if (parallelIndex) {
+        val folded = Module(new PrefoldedBtbIndex)
+        folded.io.request := indexRequest.get
+        folded.io.firstTaken := exactFirstTaken
+        folded.io.targets := s2JumpTgt
+        // Unmatched entries cannot participate in exactFirstTaken. Decoding
+        // raw RET avoids serializing target selection behind the tag compare.
+        folded.io.isReturn := VecInit(s2RawPredType.map(_ === RET))
+        folded.io.returnPc := ras.io.btbM.returnOffset
+        btbM.indexOverride.get := folded.io.index
+        when (s1Fire) {
+            assert(!indexRequest.get.useEarly || exactFirstTaken.orR)
+            assert(folded.io.index === BtbRowIndex.fetchIndex(s1PC),
+                "BTB read index must match accepted request PC")
+        }
+    }
     val s2CallMask = VecInit(s2PredType.map(_ === CALL)).asUInt
     val s2RetMask = VecInit(s2PredType.map(_ === RET)).asUInt
     ras.io.bpu.fetchCall := (exactFirstTaken & s2CallMask).orR

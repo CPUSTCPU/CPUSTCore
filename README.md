@@ -23,7 +23,7 @@ FPGA 实现与处理器微架构研究。仓库包含处理器源码、ChipLab �
 | | |
 | --- | --- |
 | **宽发射乱序后端** | 3 路整数、2 路访存发射，33 项 ROB，支持分支恢复与精确异常。 |
-| **静态分支预测** | 条件分支后向预测跳转、前向预测不跳转。预解码处理 B 和 BL，后端解析 JIRL。 |
+| **默认静态分支预测** | 条件分支后向预测跳转、前向预测不跳转。预解码处理 B 和 BL，后端解析 JIRL。 |
 | **非阻塞访存系统** | Load replay、Store forwarding、4 项 MSHR、2 项写回缓冲和可选统一 L2 解耦 miss 与流水线。 |
 | **面向 FPGA 的存储组织** | LVT PRF、Banked 队列和 Xilinx RAM wrapper 降低多端口存储与高扇出路径的实现成本。 |
 
@@ -37,7 +37,7 @@ FPGA 实现与处理器微架构研究。仓库包含处理器源码、ChipLab �
 | ROB / 物理寄存器 | 33 / 64 项 |
 | IntIQ / MemIQ | 9 / 6 项 |
 | Load Queue / Store Queue | 10 / 8 项 |
-| 分支预测 | 静态预测，未启用动态 BPU |
+| 分支预测 | 默认静态预测，生成时可选动态 BPU |
 | L1 ICache | 16 KiB，4-way，64 B cache line |
 | L1 DCache | 8 KiB，2-way，双请求端口，64 B cache line |
 | L2 Cache | 默认 64 KiB，4-way，可在 elaboration 时关闭 |
@@ -100,6 +100,12 @@ Load recovery 等关键行为。
 
 完整 ChipLab 功能、性能、综合实现和 bitstream 流程依赖外部 ChipLab 工程，
 不包含在本仓库中。
+
+### 动态预测与 BTB 索引（D1、D2）
+
+D1 用 BTB 局部计数器作快速方向预测，保留 MiniTAGE 和 RAS。D2 并行计算候选目标的 BTB 索引。
+使用 `sbt 'runMain CPUSTC.GenerateChipLabTop single d2'` 生成 D2，改用 `d1` 可生成 D1。
+两版均通过 19 项带延迟 SRAM 仿真。100 MHz 布线后，D1 和 D2 的 WNS 分别为 −0.054 ns 和 −0.187 ns，均未收敛。
 
 ### 静态预测基线（`07-pack`）
 
