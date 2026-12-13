@@ -289,6 +289,38 @@ class Rename extends Module {
     val headDequeue =
         headOccupied && headCanDrain && !io.flush && !branchMispredict
 
+    // Routing is independent of the scoreboard and free counts. Store
+    // each compaction matrix alongside its packet in the elastic buffer.
+    def routeToIq(kind: UInt): IqLayout = {
+        val valid = (0 until ndcd).map { lane =>
+            inFire(lane) && !renamed(lane).ctrl.exceptionValid &&
+                renamed(lane).ctrl.iqType === kind
+        }
+        val layout = Wire(new IqLayout)
+        for (port <- 0 until ndcd) {
+            layout.sourceOH(port) := VecInit((0 until ndcd).map { lane =>
+                if (lane == 0) valid(lane) && (port == 0).B
+                else valid(lane) && PopCount(valid.take(lane)) === port.U
+            }).asUInt
+        }
+        layout.countOH := UIntToOH(PopCount(valid), ndcd + 1)
+        val empty = WireDefault(0.U.asTypeOf(new IqLayout))
+        empty.countOH := 1.U
+        val head = RegInit(empty)
+        val tail = Reg(new IqLayout)
+        when(io.flush || branchMispredict) {
+            head := empty
+        }.elsewhen(headDequeue) {
+            head := Mux(tailOccupied, tail, layout)
+        }.elsewhen(hasFire) {
+            when(headOccupied) { tail := layout }
+                .otherwise { head := layout }
+        }
+        head
+    }
+    io.intLayout := routeToIq(CPUSTC.config.IssueQueue.IQT_INT)
+    io.memLayout := routeToIq(CPUSTC.config.IssueQueue.IQT_MEM)
+
     when(io.flush || branchMispredict) {
         headValids := VecInit(Seq.fill(ndcd)(false.B))
         tailValids := VecInit(Seq.fill(ndcd)(false.B))

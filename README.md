@@ -23,7 +23,7 @@ FPGA 实现与处理器微架构研究。仓库包含处理器源码、ChipLab �
 | | |
 | --- | --- |
 | **宽发射乱序后端** | 3 路整数、2 路访存发射，33 项 ROB，支持分支恢复与精确异常。 |
-| **分层分支预测** | 2-way BTB 与 2048 项 Agree 提供快速预测，4 x 512 项 MiniTAGE 补充长历史相关性。 |
+| **静态分支预测** | 条件分支后向预测跳转、前向预测不跳转。预解码处理 B 和 BL，后端解析 JIRL。 |
 | **非阻塞访存系统** | Load replay、Store forwarding、4 项 MSHR、2 项写回缓冲和可选统一 L2 解耦 miss 与流水线。 |
 | **面向 FPGA 的存储组织** | LVT PRF、Banked 队列和 Xilinx RAM wrapper 降低多端口存储与高扇出路径的实现成本。 |
 
@@ -37,7 +37,7 @@ FPGA 实现与处理器微架构研究。仓库包含处理器源码、ChipLab �
 | ROB / 物理寄存器 | 33 / 64 项 |
 | IntIQ / MemIQ | 9 / 6 项 |
 | Load Queue / Store Queue | 10 / 8 项 |
-| 分支预测 | 2-way BTB、2048 项 Agree、4 x 512 项 MiniTAGE、8 项 RAS |
+| 分支预测 | 静态预测，未启用动态 BPU |
 | L1 ICache | 16 KiB，4-way，64 B cache line |
 | L1 DCache | 8 KiB，2-way，双请求端口，64 B cache line |
 | L2 Cache | 默认 64 KiB，4-way，可在 elaboration 时关闭 |
@@ -66,7 +66,7 @@ Archify 源文件：[architecture.json](docs/architecture.json)。详细设计�
 ### 获取与验证
 
 ```bash
-git clone https://github.com/CPUSTCPU/CPUSTCore.git
+git clone --branch experiment/dcache https://github.com/CPUSTCPU/CPUSTCore.git
 cd CPUSTCore
 sbt --no-colors test
 ```
@@ -101,7 +101,16 @@ Load recovery 等关键行为。
 完整 ChipLab 功能、性能、综合实现和 bitstream 流程依赖外部 ChipLab 工程，
 不包含在本仓库中。
 
-### Cache 时序实验
+### 静态预测基线（`07-pack`）
+
+第七版将发射队列的派发选择提前到 Rename，保留 Load 预测唤醒和整数 P0、P1
+到 MemIQ 的快速唤醒。105 MHz 布线后全片 WNS −0.048 ns，TNS −0.071 ns，
+WHS +0.049 ns。仍有两个 setup 违例端点，均在 MemIQ。尚未上板。
+
+延迟 SRAM 仿真通过 19 项基准，合计 3,567,699 条退休指令、7,489,267 个 CPU
+周期，IPC 为 0.476375。15 项定向单测全部通过。
+
+### 既有 DCache 时序实验（`fee913d`）
 
 本实验合并 Store miss，分开控制 refill 期间的请求入口和结果返回通道，并在
 MSHR 捕获数据的已有周期提前计算替换行是否需要写回。refill 握手保持原有周期。
@@ -128,6 +137,6 @@ Verilator 运行 ChipLab 带延迟的 SRAM 性能仿真。各版本使用相同�
 Cache 组合版相同，IPC 几何平均比为 **1.000000×**。相对首次公开提交
 `d34dae6`，IPC 几何平均比为 **1.111428×（提升约 11.14%）**。
 
-运行 `sbt 'runMain CPUSTC.GenerateChipLabTop single'` 可生成参测顶层 RTL。
-`generated/chiplab-single/CPU.sv` 的 SHA-256 为
+在 `fee913d` 上运行 `sbt 'runMain CPUSTC.GenerateChipLabTop single'` 可生成该基线的顶层 RTL。
+本节记录的 `fee913d` 参测 `CPU.sv` 的 SHA-256 为
 `3854f0dc07e40a2432966a31e7ecb83bd5a9067df71789cbda01c0e523de14de`。

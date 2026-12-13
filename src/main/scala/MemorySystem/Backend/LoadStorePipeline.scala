@@ -207,8 +207,12 @@ class LoadStorePipeline(
         storeQueue.io.enqueue(staPort).valid := entrance.valid && isSta && !io.quiesce
         storeQueue.io.enqueue(staPort).bits := entrance.bits
 
-        val storeReady = Mux(isStd, storeQueue.io.enqueue(stdPort).ready,
-            Mux(isSta, storeQueue.io.enqueue(staPort).ready, false.B))
+        // Each Store port is already qualified with its own type. Its only
+        // remaining backpressure is the global queue flush. Keep the full
+        // handshake as a check, off the execute -> MemIQ release path.
+        val storeReady = (isStd || isSta) && !io.flush
+        assert(storeReady === Mux(isStd, storeQueue.io.enqueue(stdPort).ready,
+            Mux(isSta, storeQueue.io.enqueue(staPort).ready, false.B)))
         entrance.ready := !io.quiesce && Mux(isLoad, !loadFlush, storeReady)
 
         // An allocated LDQ slot can always be captured by LST. DCache
@@ -533,11 +537,15 @@ class LoadStorePipeline(
     assert(channel1LoadFire === dcache.io.mainPp(1).req.fire)
     assert(channel0LoadFire ===
         (dcache.io.mainPp(0).req.fire && !port0StoreValid))
+    // An entrance grant already proves that no older issue blocks the
+    // chosen port. Do not pass its valid through the full arbiter again.
+    val canTake1 = loadPathReady(1) && dcache.io.mainPp(1).req.ready
+    val canTake0 = loadPathReady(0) && dcache.io.mainPp(0).req.ready
     val entryIssued = VecInit(
-        (channel1GrantEntrance0 && channel1LoadFire) ||
-            (channel0GrantEntrance0 && channel0LoadFire),
-        (channel1GrantEntrance1 && channel1LoadFire) ||
-            (channel0GrantEntrance1 && channel0LoadFire)
+        (channel1GrantEntrance0 && canTake1) ||
+            (channel0GrantEntrance0 && canTake0),
+        (channel1GrantEntrance1 && canTake1) ||
+            (channel0GrantEntrance1 && canTake0)
     )
     loadStateTable.io.entryIssued := entryIssued
 

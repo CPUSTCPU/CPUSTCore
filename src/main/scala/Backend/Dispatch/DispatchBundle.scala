@@ -64,6 +64,8 @@ class LsqDispatchIO extends Bundle {
 }
 
 class IssueDispatchIO(enqWidth: Int) extends Bundle {
+    // Applies a request count (including zero) to the allocator.
+    val bundleFire = Input(Bool())
     val reqCountOH = Input(UInt((enqWidth + 1).W))
     val canAccept  = Output(Bool())
     val enq        = Input(Vec(enqWidth, Valid(new DispatchUop)))
@@ -72,6 +74,8 @@ class IssueDispatchIO(enqWidth: Int) extends Bundle {
 }
 
 class DispatchIO extends Bundle {
+    val intLayout = Input(new CPUSTC.backend.rename.IqLayout)
+    val memLayout = Input(new CPUSTC.backend.rename.IqLayout)
     val flush = Input(Bool())
     val branchMispredict = Input(Bool())
 

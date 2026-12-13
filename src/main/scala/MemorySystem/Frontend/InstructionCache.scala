@@ -284,8 +284,6 @@ class ICache(useBlackBoxRam: Boolean = true) extends Module {
     io.tlb.req.bits.stall := false.B
     io.tlb.req.bits.access := TLBAccess.Fetch
     io.tlb.req.bits.token := io.pp.req.bits.pc(15, 0)
-    val metaReadPc = Mux(reqFire, io.pp.req.bits.pc, c1s1.req.pc)
-    val metaReadIndex = getIndex(metaReadPc)
     // A MicroTLB miss holds c1s1/c1s2 metadata. Keep the synchronous data RAM
     // on c1s2 as well, otherwise its output can be paired with the old c1s2 PC.
     val tlbWaitHoldsS2 =
@@ -303,11 +301,24 @@ class ICache(useBlackBoxRam: Boolean = true) extends Module {
     val useMissRamAddr =
         (missState === sMissReq || missState === sRefilling) &&
             !redirectReplace
-    metaValidReadIndex := Mux(useMissRamAddr, ramWriteIndex, metaReadIndex)
+    // Hold the synchronous tag output when its accepted request is stalled.
+    // The next request PC can reach the address pins before its handshake.
+    val restartMetaRead = missState === sReStart && !redirectReplace
+    val maintenanceMetaRead = useMissRamAddr || restartMetaRead
+    val maintenanceMetaIndex = Mux(
+        restartMetaRead, getIndex(c1s1.req.pc), ramWriteIndex
+    )
+    val metaReadIndex = Mux(
+        maintenanceMetaRead, maintenanceMetaIndex, getIndex(io.pp.req.bits.pc)
+    )
+    val metaReadEnable = reqFire || maintenanceMetaRead
+    when(metaReadEnable) {
+        metaValidReadIndex := metaReadIndex
+    }
     meta.zipWithIndex.foreach { case (metat, i) =>
         metat.clka := clock
-        metat.addra := Mux(useMissRamAddr, ramWriteIndex, metaReadIndex)
-        metat.ena := true.B
+        metat.addra := metaReadIndex
+        metat.ena := metaReadEnable
         metat.dina := metaWrite.asUInt
         metat.wea := refillCacheable && c1s2.replaceOH(i)
         when(refillCacheable && c1s2.replaceOH(i)) {

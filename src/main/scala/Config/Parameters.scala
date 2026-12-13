@@ -197,6 +197,9 @@ object LoadStoreQueue {
 // Memory-system capacities live here with the rest of the core parameters.
 // MemoryConfig.scala exposes compatibility views for existing memory modules.
 object MemorySystemConfig {
+    object MMU {
+        val enableMicroTlb = false
+    }
     object ICache {
         val fetchWidth = Fetch.nfch
         val sets = 64

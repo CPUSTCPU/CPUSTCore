@@ -869,7 +869,9 @@ class FetchTargetQueue(useBlackBoxRam: Boolean = false) extends Module {
     when(io.branchRedirect.valid) {
         assert(!io.enq.fire)
         assert(inWindow(io.branchRedirect.bits.ptr, trainHead, allocTail))
-        assert(recoveryLongHistoryValid)
+        // Without a BPU there is no history to restore. Still check the FTQ generation.
+        assert(!longHistoryValid(io.branchRedirect.bits.ptr.idx))
+        assert(longHistoryHigh(io.branchRedirect.bits.ptr.idx) === io.branchRedirect.bits.ptr.high)
     }
 
     when(io.hardRedirect) {
@@ -912,7 +914,7 @@ class FetchTargetQueue(useBlackBoxRam: Boolean = false) extends Module {
         assert(samePtr(trainBase.ptr, trainHead))
         assert(PopCount(trainOH) === 1.U)
         when(trainBase.brMask(trainSlot)) {
-            assert(headPredictorMeta.valid)
+            assert(!headPredictorMeta.valid)
             assert(predictorSidecarRead.high === trainHead.high)
         }
     }

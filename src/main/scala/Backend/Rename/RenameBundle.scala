@@ -66,7 +66,14 @@ class RenameStatus extends Bundle {
     val tagBlocked    = Bool()
 }
 
+class IqLayout extends Bundle {
+    val sourceOH = Vec(ndcd, UInt(ndcd.W))
+    val countOH = UInt((ndcd + 1).W)
+}
+
 class RenameIO extends Bundle {
+    val intLayout = Output(new IqLayout)
+    val memLayout = Output(new IqLayout)
     val flush = Input(Bool())
 
     val in  = Vec(ndcd, Flipped(Decoupled(new DecodeOut)))

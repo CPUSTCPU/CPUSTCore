@@ -452,8 +452,45 @@ class MissStatusHoldingRegister(
     // accepted hit below must append exactly once.
     val nextEntries = WireDefault(lineUpdatedEntries)
     for (index <- 0 until length) {
-        val port1Targets = reqFire1 && hitOH1(index)
-        val port0Targets = reqFire0 && !io.req0.bits.store && hitOH0(index)
+        // A new line can own Store data only in the first empty slot.
+        // A hit can only modify its own slot. Neither condition needs the
+        // global two-request allocation or waiter arbitration result.
+        val atTail = index.U === count
+        val writeStore = io.req0.valid && io.req0.bits.store &&
+            requestAdmissionOpen && (hasTwoFreeEntries || earlyStoreCompletion) &&
+            (atTail || hitOH0(index))
+        for (word <- 0 until DcacheConfig.DcacheLineWord) {
+            val oldWord = entries(index).storeBuffer(word)
+            val updated = (oldWord & ~alignedStoreBitMask) |
+                (alignedStoreData & alignedStoreBitMask)
+            val nextWord = Mux(writeStore && storeWordIndex === word.U,
+                updated, baseEntries(index).storeBuffer(word))
+            nextEntries(index).storeBuffer(word) := nextWord
+            // Unwritten bytes are masked out during refill, including tail
+            // slots tentatively populated when the actual Store was a hit.
+            val validBits = byteMaskToBitMask(lineUpdatedEntries(index).storeWen(word))
+            when(index.U < nextCount) {
+                assert(((nextWord ^ lineUpdatedEntries(index).storeBuffer(word)) &
+                    validBits) === 0.U)
+            }
+        }
+        // Resolve the append position locally. A request can hit at most one
+        // live line. The port-1 reservation only affects that same line.
+        val n = entries(index).waiterCount
+        val hasSlot = n < waiterSlots.U
+        val first = UIntToOH(n, waiterSlots)
+        val second = (first << 1)(waiterSlots - 1, 0)
+        val port1Targets = io.req1.valid && loadAdmissionOpen &&
+            hitOH1(index) && hasSlot
+        val port0Candidate = io.req0.valid && !io.req0.bits.store &&
+            loadAdmissionOpen && hitOH0(index) && hasSlot
+        val port0Targets = port0Candidate &&
+            !(port1Targets && first(waiterSlots - 1))
+        val slotFor0 = Mux(port1Targets, second, first)
+        assert(port1Targets === (reqFire1 && hitOH1(index)))
+        assert(port0Targets === (reqFire0 && !io.req0.bits.store && hitOH0(index)))
+        when(port1Targets) { assert(first === req1HitSlotOH) }
+        when(port0Targets) { assert(slotFor0 === req0HitSlotOH) }
         val finalWaiterCount = entries(index).waiterCount +
             port1Targets.asUInt + port0Targets.asUInt
 
@@ -461,10 +498,10 @@ class MissStatusHoldingRegister(
             nextEntries(index).waiterCount := finalWaiterCount
         }
         for (slot <- 0 until waiterSlots) {
-            when(port1Targets && req1HitSlotOH(slot)) {
+            when(port1Targets && first(slot)) {
                 nextEntries(index).waiters(slot) := req1Waiter
             }
-            when(port0Targets && req0HitSlotOH(slot)) {
+            when(port0Candidate && slotFor0(slot)) {
                 nextEntries(index).waiters(slot) := req0Waiter
             }
         }

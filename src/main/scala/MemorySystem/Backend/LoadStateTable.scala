@@ -459,7 +459,7 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
     // separately from resident waiters.
     val replayStoreWakeSetMask = VecInit((0 until length).map { index =>
         io.loadStoreBack.map { back =>
-            back.storeData && !allocationMask(index) &&
+            back.storeData &&
                 sameCycleStoreWake(back) &&
                 residentMatches(
                     index,
@@ -471,10 +471,10 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
     }).asUInt
     val storeWakeSetMask = residentStoreWakeSetMask | replayStoreWakeSetMask
 
-    // Keep T15's source-ordered updates. Allocation is connected again after
-    // all old-resident events so a reused slot always belongs to the new load.
-    val nextIssueReady = Wire(Vec(length, Bool()))
-    nextIssueReady := VecInit((issueReady | storeWakeSetMask).asBools)
+    // Compute the old resident's readiness without the late allocation mask.
+    // Allocation overrides only at the final mux. Payload guards are unchanged.
+    val residentReady = Wire(Vec(length, Bool()))
+    residentReady := VecInit((issueReady | storeWakeSetMask).asBools)
     val readyMask = issueReady & (~io.ptrCtrl.flushMask).asUInt
 
     val headLoadStalled = io.robHeadLoad.valid && io.robHeadLoad.bits.waiting
@@ -636,7 +636,7 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
     when(io.uncacheReq.fire) {
         for (index <- 0 until length) {
             when(headLoadOH(index)) {
-                nextIssueReady(index) := false.B
+                residentReady(index) := false.B
                 entries(index).executing := true.B
                 entries(index).complete := false.B
             }
@@ -687,15 +687,18 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
             assert(PopCount(back.inst.ldindex) === 1.U,
                 "LoadStateTable: replayed ldindex must be one-hot")
             for (index <- 0 until length) {
-                when(!allocationMask(index) && residentMatches(
+                val matchesResident = residentMatches(
                     index,
                     back.inst.ldindex,
                     back.inst.ldindexHigh,
                     back.inst.robPtr
-                )) {
-                    entries(index).executing := false.B
-                    nextIssueReady(index) :=
+                )
+                when(matchesResident) {
+                    residentReady(index) :=
                         sameCycleStoreWake(back) || !storeStillBlocked
+                }
+                when(matchesResident && !allocationMask(index)) {
+                    entries(index).executing := false.B
                     entries(index).waitType.mshrFull := false.B
                     entries(index).waitType.storeData := back.waitStoreData
                     entries(index).waitType.storeComplete := back.partialOverlap
@@ -713,14 +716,17 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
             assert(PopCount(back.inst.ldindex) === 1.U,
                 "LoadStateTable: replayed ldindex must be one-hot")
             for (index <- 0 until length) {
-                when(!allocationMask(index) && residentMatches(
+                val matchesResident = residentMatches(
                     index,
                     back.inst.ldindex,
                     back.inst.ldindexHigh,
                     back.inst.robPtr
-                )) {
+                )
+                when(matchesResident) {
+                    residentReady(index) := io.interReplay.mshrProgress
+                }
+                when(matchesResident && !allocationMask(index)) {
                     entries(index).executing := false.B
-                    nextIssueReady(index) := io.interReplay.mshrProgress
                     entries(index).waitType.mshrFull := true.B
                     entries(index).waitType.storeData := false.B
                     entries(index).waitType.storeComplete := false.B
@@ -736,7 +742,7 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
         when(io.issueInsts(port).fire) {
             for (index <- 0 until length) {
                 when(selectedOH(port)(index)) {
-                    nextIssueReady(index) := false.B
+                    residentReady(index) := false.B
                     entries(index).executing := true.B
                     entries(index).complete := false.B
                 }
@@ -759,15 +765,18 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
         //========================= keep trace of outing load ========================
         when(io.complete(port).valid) {
             for (index <- 0 until length) {
-                when(!allocationMask(index) && residentMatches(
+                val matchesResident = residentMatches(
                     index,
                     io.complete(port).bits.ldindex,
                     io.complete(port).bits.ldindexHigh,
                     io.complete(port).bits.robPtr
-                )) {
+                )
+                when(matchesResident) {
+                    residentReady(index) := false.B
+                }
+                when(matchesResident && !allocationMask(index)) {
                     entries(index).executing := false.B
                     entries(index).complete := true.B
-                    nextIssueReady(index) := false.B
                     entries(index).waitType := 0.U.asTypeOf(new LoadWaitType)
                     entries(index).forwarded := io.complete(port).bits.forwarded
                     entries(index).forwardSqindex := io.complete(port).bits.forwardSqindex
@@ -790,11 +799,11 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
     for (index <- 0 until length) {
         val canWake = entries(index).valid && !entries(index).inst.uncache &&
             !entries(index).executing && !entries(index).complete &&
-            !allocationMask(index) && !issueFireMask(index) &&
+            !issueFireMask(index) &&
             !completionMask(index)
         when(canWake && entries(index).waitType.mshrFull &&
             io.interReplay.mshrProgress) {
-            nextIssueReady(index) := true.B
+            residentReady(index) := true.B
         }
         val waitsForStoreComplete = entries(index).waitType.storeComplete
         val unresolvedState = Mux(
@@ -810,7 +819,7 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
         val waitsForStore = entries(index).waitType.storeData ||
             entries(index).waitType.storeComplete
         when(canWake && waitsForStore && !storeStillBlocked) {
-            nextIssueReady(index) := true.B
+            residentReady(index) := true.B
         }
     }
 
@@ -818,38 +827,37 @@ class LoadStateTable(enableDebug: Boolean = false) extends Module {
         when(io.storeFreedMask.orR && !allocationMask(index)) {
             entries(index).inst.storeDepMask := entries(index).inst.storeDepMask & ~io.storeFreedMask
         }
+        val replayAfterRedirect = io.ptrCtrl.redirect && entries(index).valid &&
+            entries(index).executing && !entries(index).complete &&
+            !entries(index).inst.uncache
+        when(io.ptrCtrl.flushMask(index)) {
+            residentReady(index) := false.B
+        }.elsewhen(replayAfterRedirect) {
+            residentReady(index) := true.B
+        }.elsewhen(retiredMask(index)) {
+            residentReady(index) := false.B
+        }
         when(io.ptrCtrl.flushMask(index) && !allocationMask(index)) {
             entries(index).valid := false.B
-            nextIssueReady(index) := false.B
             entries(index).executing := false.B
             entries(index).complete := false.B
             entries(index).waitType := 0.U.asTypeOf(new LoadWaitType)
-        }.elsewhen(io.ptrCtrl.redirect && entries(index).valid &&
-            entries(index).executing && !entries(index).complete &&
-            !entries(index).inst.uncache) {
-            nextIssueReady(index) := true.B
+        }.elsewhen(replayAfterRedirect) {
             entries(index).executing := false.B
             entries(index).waitType := 0.U.asTypeOf(new LoadWaitType)
             entries(index).waitSqindex := 0.U
             entries(index).waitSqindexHigh := false.B
         }.elsewhen(retiredMask(index) && !allocationMask(index)) {
             entries(index) := 0.U.asTypeOf(new TableEntry)
-            nextIssueReady(index) := false.B
         }
     }
 
-    // Final connection: all signals above describe the old resident. A new
-    // allocation owns both payload and issueability for the reused slot.
-    for (port <- 0 until LoadQueueConfig.EnqNum) {
-        when(io.entry(port).valid) {
-            for (index <- 0 until length) {
-                when(io.entry(port).ldindex(index)) {
-                    nextIssueReady(index) :=
-                        !io.entry(port).uncache && !io.entryIssued(port)
-                }
-            }
-        }
-    }
+    // Ports cannot allocate the same index (asserted below).
+    val incomingReady = io.entry.zip(io.entryIssued).map { case (entry, issued) =>
+        Mux(entry.valid && !entry.uncache && !issued, entry.ldindex, 0.U(length.W))
+    }.reduce(_ | _)
+    val nextIssueReady = VecInit(((residentReady.asUInt & ~allocationMask) |
+        incomingReady).asBools)
 
     issueReady := nextIssueReady.asUInt
 

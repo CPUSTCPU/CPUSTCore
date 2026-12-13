@@ -349,11 +349,12 @@ class RegisterRead extends Module {
         val rp = intNissue * 2 + m
 
         val readAny  = in.bits.src1Read || in.bits.src2Read
-        val readAddr = Mux(
-            in.bits.src2Read,
-            in.bits.uop.reg.psrc2,
-            in.bits.uop.reg.psrc1
-        )
+        // The registered tag drives the asynchronous memory PRF read directly.
+        val readAddr = in.bits.memReadAddr
+        when(in.valid) {
+            assert(readAddr === Mux(in.bits.src2Read,
+                in.bits.uop.reg.psrc2, in.bits.uop.reg.psrc1))
+        }
 
         val readAccepted = in.fire && readAny
         val selectedFastWakeup = Mux(
@@ -363,7 +364,7 @@ class RegisterRead extends Module {
         )
 
         io.rfReadReq(rp).en   := readAccepted
-        io.rfReadReq(rp).addr := Mux(readAny, readAddr, 0.U)
+        io.rfReadReq(rp).addr := readAddr
 
         val rfData = readRfOperand(readAny, readAddr, io.rfReadData(rp))
 
@@ -408,8 +409,20 @@ class RegisterRead extends Module {
         preAgu.io.memType := in.bits.uop.mem.memType
 
         val isAddrOp = in.bits.memOp === MEM_LD || in.bits.memOp === MEM_STA
-        val fastAddress =
-            io.fastAddressMap.byVseg(preAgu.io.vaddr(31, 29))
+        // The low 29 bits can add at most one to the segment. Look up
+        // both possible segments in parallel with the address calculation.
+        val offset = in.bits.uop.imm
+        val seg0 = preAguBase(31, 29) +% offset(31, 29)
+        val loCarry = (preAguBase(13, 0) +& offset(13, 0))(14)
+        val hiSum = preAguBase(28, 14) +& offset(28, 14)
+        val segCarry = hiSum(15) || (hiSum(14, 0).andR && loCarry)
+        val fastAddress = Mux(segCarry,
+            io.fastAddressMap.byVseg(seg0 +% 1.U),
+            io.fastAddressMap.byVseg(seg0))
+        when(readAccepted) {
+            assert(fastAddress.asUInt ===
+                io.fastAddressMap.byVseg(preAgu.io.vaddr(31, 29)).asUInt)
+        }
 
         memNextBits(m).uop.connectFrom(in.bits.uop)
         memNextBits(m).uop.spec.brMask :=

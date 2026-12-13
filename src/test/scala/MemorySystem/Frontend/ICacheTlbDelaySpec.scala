@@ -122,7 +122,11 @@ class ICacheTlbDelaySpec extends AnyFlatSpec with ChiselScalatestTester {
       // repeatedly selected B's RAM address here even though B had no valid
       // translation response, replacing the data associated with A.
       driveTlbBits(bPc)
-      dut.clock.step(3)
+      // Unaccepted addresses must not replace B's tag while its TLB waits.
+      for (pc <- Seq(0x2080, 0x30c0, 0x4100)) {
+        dut.io.pp.req.bits.pc.poke(pc.U)
+        dut.clock.step()
+      }
       dut.io.pp.resp.valid.expect(false.B)
 
       dut.io.tlb.resp.valid.poke(true.B)
@@ -131,6 +135,50 @@ class ICacheTlbDelaySpec extends AnyFlatSpec with ChiselScalatestTester {
       dut.io.tlb.resp.valid.poke(false.B)
 
       dut.io.pp.resp.valid.expect(true.B)
+      dut.io.pp.resp.bits.pc.expect(aPc.U)
+      dut.io.pp.resp.bits.instrs.expect(aFetch.U)
+      dut.clock.step()
+      dut.io.pp.resp.valid.expect(true.B)
+      dut.io.pp.resp.bits.pc.expect(bPc.U)
+      dut.io.pp.resp.bits.instrs.expect(bFetch.U)
+      dut.clock.step(2)
+
+      // Fill the remaining ways of A's set, then replace A while a younger
+      // fetch of A is still waiting for translation in c1s1.
+      for (pc <- Seq(0x2000, 0x3000, 0x4000)) {
+        fillLine(BigInt(pc), BigInt(pc), BigInt(pc))
+      }
+      val replacingPc = BigInt(0x5000)
+      acceptFetch(replacingPc)
+      driveTlbBits(replacingPc)
+      dut.io.tlb.resp.valid.poke(true.B)
+      dut.io.pp.req.bits.pc.poke(aPc.U)
+      dut.io.pp.req.bits.mask.poke(fullMask.U)
+      dut.io.pp.req.valid.poke(true.B)
+      dut.io.pp.req.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.tlb.resp.valid.poke(false.B)
+      dut.io.pp.req.valid.poke(false.B)
+      waitUntil(dut.io.missReq.req.valid, "replacing miss")
+      dut.io.missReq.req.bits.paddr.expect(replacingPc.U)
+      dut.clock.step()
+      dut.io.missReq.resp.bits.refillLine.poke(replacingPc.U)
+      dut.io.missReq.resp.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.missReq.resp.valid.poke(false.B)
+      dut.io.pp.req.bits.pc.poke(0x8080.U)
+      dut.clock.step(4)
+      returnTranslation(aPc)
+
+      // The retained A request must observe the replacement and miss again.
+      waitUntil(dut.io.missReq.req.valid, "A miss after same-set replacement")
+      dut.io.missReq.req.bits.paddr.expect(aPc.U)
+      dut.clock.step()
+      dut.io.missReq.resp.bits.refillLine.poke(aLine.U)
+      dut.io.missReq.resp.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.missReq.resp.valid.poke(false.B)
+      waitUntil(dut.io.pp.resp.valid, "A refetch after replacement")
       dut.io.pp.resp.bits.pc.expect(aPc.U)
       dut.io.pp.resp.bits.instrs.expect(aFetch.U)
     }

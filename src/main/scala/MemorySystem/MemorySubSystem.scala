@@ -83,7 +83,7 @@ class MemorySubSystem(
     private val enableL2 = memSysConfig.enableL2
 
     val icache = Module(new ICache(useBlackBoxRam = useBlackBoxRam))
-    val tlb = Module(new TLB(nPorts = 4))
+    val tlb = Module(new TLB(nPorts = 4, enableMicroTlb = memSysConfig.enableMicroTlb))
     val loadStorePipeline = Module(new LoadStorePipeline(
         useBlackBoxRam = useBlackBoxRam,
         enablePerfCounters = enablePerfCounters,
@@ -670,7 +670,12 @@ class MemorySubSystem(
             !io.backendFlush &&
             !recoveryKillsSourceLoad
         sink.valid := bypassValid || liveTranslationResponse
-        sink.bits := Mux(liveTranslationResponse, translated, source.bits)
+        // Only a waiting port can return a translation. Select its payload
+        // before checking liveness so flush and TLB valid only gate the transfer.
+        sink.bits := Mux(dTranslationWaiting(port), translated, source.bits)
+        when(sink.valid) {
+            assert(dTranslationWaiting(port) === liveTranslationResponse)
+        }
 
         source.ready := Mux(
             sourceIsPageAccess || dTranslationWaiting(port),

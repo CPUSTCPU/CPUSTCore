@@ -79,8 +79,9 @@ class ClusterFreeIndexQueue(
 
     val banks = RegInit(initialBanks)
 
-    val headBankOH = RegInit(1.U(numBanks.W))
-    val headRowOH = RegInit(1.U(rowsPerBank.W))
+    // A single rotating pointer indexes the flattened bank/row array.
+    // Each lane reads a fixed permutation, with no carry between banks.
+    val headOH = RegInit(1.U(numEntries.W))
     val tailBankOH = RegInit(1.U(numBanks.W))
     val tailRowOH = RegInit(1.U(rowsPerBank.W))
 
@@ -121,17 +122,11 @@ class ClusterFreeIndexQueue(
     private def selectStep(states: Vec[UInt], count: UInt): UInt =
         Mux1H((0 to allocWidth).map(i => count === i.U), states)
 
-    val headBanks = steppedBanks(headBankOH)
-    val headRows = steppedRows(headBankOH, headRowOH)
+    val headSteps = VecInit((0 to allocWidth).map(step => headOH.rotateLeft(step)))
     val bankAllocOH = Wire(Vec(allocWidth, UInt(numEntries.W)))
-
+    val flatBanks = (0 until numEntries).map(i => banks(i % numBanks)(i / numBanks))
     for (lane <- 0 until allocWidth) {
-        val bankReadData = Wire(Vec(numBanks, UInt(bankPayloadWidth.W)))
-        for (bank <- 0 until numBanks) {
-            bankReadData(bank) := Mux1H(headRows(lane), banks(bank))
-        }
-
-        val bankReadPayload = Mux1H(headBanks(lane), bankReadData)
+        val bankReadPayload = Mux1H(headSteps(lane), flatBanks)
         val bankReadOH = if (useCompactBankPayload) {
             UIntToOH(bankReadPayload, numEntries)
         } else {
@@ -266,11 +261,29 @@ class ClusterFreeIndexQueue(
             (spillCount === spills.U) -> candidate
         })
     }
-    val bankReturnPayload = if (useCompactBankPayload) {
-        VecInit(bankReturnOH.map(OHToUInt(_)))
-    } else {
-        bankReturnOH
+    // Registered returns precede pending recoveries. Allocation consumes a
+    // prefix of the returns only. Build both write windows before the late
+    // dispatch handshake, leaving a single data select at each bank.
+    private def payload(oh: UInt): UInt =
+        if (useCompactBankPayload) OHToUInt(oh) else oh
+
+    val returns = compactedReturn.map(payload)
+    val recoveries = recoveryOH.map(payload)
+    def writeWindow(requested: UInt): Vec[UInt] = {
+        val consumed = Mux(requested < returnCount, requested, returnCount)
+        val spills = returnCount - consumed
+        VecInit((0 until allocWidth).map { lane =>
+            val fromReturn = Mux1H((0 until allocWidth - lane).map { skip =>
+                (consumed === skip.U) -> returns(lane + skip)
+            })
+            val fromRecovery = Mux1H((0 to lane).map { offset =>
+                (spills === offset.U) -> recoveries(lane - offset)
+            })
+            Mux(spills > lane.U, fromReturn, fromRecovery)
+        })
     }
+    val heldPayload = writeWindow(0.U)
+    val acceptedPayload = writeWindow(io.allocCount)
 
     val tailBanks = steppedBanks(tailBankOH)
     val tailRows = steppedRows(tailBankOH, tailRowOH)
@@ -285,7 +298,10 @@ class ClusterFreeIndexQueue(
 
             when(writeHits.asUInt.orR) {
                 val writeRow = Mux1H(writeHits, tailRows.take(allocWidth))
-                val writeData = Mux1H(writeHits, bankReturnPayload)
+                val writeData = Mux(doAllocate,
+                    Mux1H(writeHits, acceptedPayload),
+                    Mux1H(writeHits, heldPayload))
+                assert(writeData === Mux1H(writeHits, bankReturnOH.map(payload)))
                 for (row <- 0 until rowsPerBank) {
                     when(writeRow(row)) {
                         banks(bank)(row) := writeData
@@ -298,8 +314,7 @@ class ClusterFreeIndexQueue(
     }
 
     when(io.flush) {
-        headBankOH := 1.U
-        headRowOH := 1.U
+        headOH := 1.U
         tailBankOH := 1.U
         tailRowOH := 1.U
         mainFreeCount := numEntries.U
@@ -307,8 +322,7 @@ class ClusterFreeIndexQueue(
         pendingReleaseMask := 0.U
         allocatedMask := 0.U
     }.otherwise {
-        headBankOH := selectStep(headBanks, bankAllocatedCount)
-        headRowOH := selectStep(headRows, bankAllocatedCount)
+        headOH := selectStep(headSteps, bankAllocatedCount)
         tailBankOH := selectStep(tailBanks, bankReturnCount)
         tailRowOH := selectStep(tailRows, bankReturnCount)
 
@@ -325,8 +339,7 @@ class ClusterFreeIndexQueue(
     io.allocatedMask := allocatedMask
     io.pendingReleaseMask := pendingReleaseMask
 
-    assert(PopCount(headBankOH) === 1.U)
-    assert(PopCount(headRowOH) === 1.U)
+    assert(PopCount(headOH) === 1.U)
     assert(PopCount(tailBankOH) === 1.U)
     assert(PopCount(tailRowOH) === 1.U)
     assert(mainFreeCount <= numEntries.U)

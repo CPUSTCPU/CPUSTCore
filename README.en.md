@@ -23,7 +23,7 @@ Design resources: [design report](docs/design.pdf) · [editable architecture dia
 | | |
 | --- | --- |
 | **Wide out-of-order backend** | Three integer and two memory issue ports, a 33-entry ROB, branch recovery, and precise exceptions. |
-| **Layered branch prediction** | A 2-way BTB and 2048-entry Agree predictor provide the fast path; four 512-entry MiniTAGE tables capture longer history. |
+| **Static branch prediction** | Conditional branches use backward-taken, forward-not-taken prediction. Predecode handles B and BL, and the backend resolves JIRL. |
 | **Non-blocking memory system** | Load replay, store forwarding, four MSHRs, two writeback buffers, and an optional unified L2 decouple misses from the pipeline. |
 | **FPGA-oriented storage** | An LVT physical register file, banked queues, and Xilinx RAM wrappers reduce the cost of multi-port storage and high-fanout paths. |
 
@@ -37,7 +37,7 @@ Design resources: [design report](docs/design.pdf) · [editable architecture dia
 | ROB / physical registers | 33 / 64 entries |
 | IntIQ / MemIQ | 9 / 6 entries |
 | Load Queue / Store Queue | 10 / 8 entries |
-| Branch prediction | 2-way BTB, 2048-entry Agree, 4 x 512-entry MiniTAGE, 8-entry RAS |
+| Branch prediction | Static prediction with the dynamic BPU disabled |
 | L1 instruction cache | 16 KiB, 4-way, 64-byte lines |
 | L1 data cache | 8 KiB, 2-way, two request ports, 64-byte lines |
 | L2 cache | 64 KiB, 4-way by default; optional at elaboration time |
@@ -67,7 +67,7 @@ for the complete dependency list.
 ### Clone and Test
 
 ```bash
-git clone https://github.com/CPUSTCPU/CPUSTCore.git
+git clone --branch experiment/dcache https://github.com/CPUSTCPU/CPUSTCore.git
 cd CPUSTCore
 sbt --no-colors test
 ```
@@ -102,3 +102,11 @@ common `CPUSTC.*` top-level package.
 
 The complete ChipLab functional, performance, implementation, and bitstream
 flow depends on an external ChipLab project and is not included here.
+
+### Static baseline (`07-pack`)
+
+The `07-pack` development baseline moves dispatch selection into Rename and
+keeps both predictive load wakeup and fast wakeup from P0 and P1 to MemIQ.
+At 105 MHz, routed WNS was −0.048 ns, TNS was −0.071 ns, and WHS was +0.049 ns.
+Two setup violations remain in MemIQ. All 19 delayed SRAM benchmarks and 15
+focused tests passed. Aggregate IPC was 0.476375. No board tests were run.

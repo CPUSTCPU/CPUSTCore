@@ -84,6 +84,9 @@ class LvtPhysicalRegisterFile(
 
     // For each physical register, identify the bank containing its newest value.
     val liveValue = Reg(Vec(npreg, UInt(bankWidth.W)))
+    // A predecoded owner for the memory read ports lets the asynchronous
+    // bank data and one-hot enables converge directly at the pre-AGU.
+    val memOwner = Reg(Vec(npreg, UInt(nWrite.W)))
 
     val writeOH = Wire(Vec(nWrite, UInt(npreg.W)))
 
@@ -106,6 +109,7 @@ class LvtPhysicalRegisterFile(
                 banks(w)(r)(write.bits.addr) := write.bits.data
             }
             liveValue(write.bits.addr) := w.U
+            memOwner(write.bits.addr) := (BigInt(1) << w).U(nWrite.W)
         }
     }
 
@@ -150,11 +154,17 @@ class LvtPhysicalRegisterFile(
             (0 until nWrite).map(w => w.U -> bankData(w))
         )
 
-        io.readData(r) := Mux(
-            addr === 0.U,
-            0.U,
-            Mux(dataHits.asUInt.orR, forwarded, stored)
-        )
+        if (r < forwardingReadPorts) {
+            io.readData(r) := Mux(addr === 0.U, 0.U,
+                Mux(dataHits.asUInt.orR, forwarded, stored))
+        } else {
+            val owner = memOwner(addr)
+            io.readData(r) := Mux(addr === 0.U, 0.U, Mux1H(owner, bankData))
+            when(req.en && addr =/= 0.U && initialized(addr)) {
+                assert(owner === UIntToOH(liveValue(addr), nWrite))
+                assert(io.readData(r) === stored)
+            }
+        }
 
         assert(PopCount(allWriteHits) <= 1.U)
 

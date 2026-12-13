@@ -393,65 +393,20 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         }).asUInt
     }
 
-    def selectYoungestBanked(
-        candidates: UInt,
-        boundaryOH: UInt
-    ): (UInt, UInt, UInt, Bool) = {
-        require(candidates.getWidth == boundaryOH.getWidth)
-        val width = candidates.getWidth
-        require(width % 2 == 0)
-        val bankDepth = width / 2
-        val beforeBoundary = VecInit((0 until width).map { index =>
-            if (index == width - 1) false.B
-            else boundaryOH(width - 1, index + 1).orR
-        }).asUInt
-
-        def selectBank(parity: Int): (UInt, Bool, Bool) = {
-            val bankCandidates = VecInit((0 until bankDepth).map { index =>
-                candidates(2 * index + parity)
+    // The boundary is one-hot. For i < j, j is younger unless the circular
+    // interval (i, j] contains the boundary. The converse holds for j < i.
+    // Decode these intervals beside the address compare, then reduce each
+    // candidate's younger matches in parallel.
+    def youngestMatch(candidates: UInt, boundaryOH: UInt): UInt = {
+        val size = candidates.getWidth
+        VecInit((0 until size).map { i =>
+            val younger = VecInit((0 until size).map { j =>
+                if (j > i) !boundaryOH(j, i + 1).orR
+                else if (j < i) boundaryOH(i, j + 1).orR
+                else false.B
             }).asUInt
-            val bankBeforeBoundary = VecInit((0 until bankDepth).map { index =>
-                beforeBoundary(2 * index + parity)
-            }).asUInt
-            val beforeCandidates = bankCandidates & bankBeforeBoundary
-            val wrappedCandidates = bankCandidates & (~bankBeforeBoundary).asUInt
-            val beforeSelectOH = Reverse(
-                PriorityEncoderOH(Reverse(beforeCandidates))
-            )
-            val wrappedSelectOH = Reverse(
-                PriorityEncoderOH(Reverse(wrappedCandidates))
-            )
-            val winnerOH = Mux(beforeCandidates.orR, beforeSelectOH, wrappedSelectOH)
-
-            (winnerOH, winnerOH.orR, (winnerOH & bankBeforeBoundary).orR)
-        }
-
-        val (bank0WinnerOH, bank0Valid, bank0BeforeBoundary) = selectBank(0)
-        val (bank1WinnerOH, bank1Valid, bank1BeforeBoundary) = selectBank(1)
-        val bank1HigherInSameSegment = VecInit((0 until bankDepth).map { index =>
-            bank1WinnerOH(index) && bank0WinnerOH(index, 0).orR
-        }).asUInt.orR
-        val sameSegment =
-            (bank0BeforeBoundary && bank1BeforeBoundary) ||
-                (!bank0BeforeBoundary && !bank1BeforeBoundary)
-        val chooseBank1 = bank1Valid && (
-            !bank0Valid ||
-                (bank1BeforeBoundary && !bank0BeforeBoundary) ||
-                (sameSegment && bank1HigherInSameSegment)
-        )
-        val bank0WinnerFullOH = VecInit((0 until width).map { index =>
-            if (index % 2 == 0) bank0WinnerOH(index / 2) else false.B
+            candidates(i) && !(candidates & younger).orR
         }).asUInt
-        val bank1WinnerFullOH = VecInit((0 until width).map { index =>
-            if (index % 2 == 1) bank1WinnerOH(index / 2) else false.B
-        }).asUInt
-
-        (
-            Mux(chooseBank1, bank1WinnerFullOH, bank0WinnerFullOH),
-            bank0WinnerOH,
-            bank1WinnerOH,
-            chooseBank1
-        )
     }
 
     def incWay(ptr: UInt): UInt = {
@@ -554,38 +509,36 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
                 forwardBoundaryOH,
                 forwardBoundaryHigh
             ), 0.U)
-        val (selectOH, bank0SelectOH, bank1SelectOH, chooseBank1) =
-            selectYoungestBanked(candidates, forwardBoundaryOH)
+        val selectOH = youngestMatch(candidates, forwardBoundaryOH)
         val legacySelectOH = selectYoungestOH(candidates, forwardBoundaryOH)
-        val bank0SelectedSource = Mux1H(bank0SelectOH, VecInit(
-            (0 until StoreQueueConfig.length / 2).map { index =>
-                io.forwardSources(2 * index)
-            }
-        ))
-        val bank1SelectedSource = Mux1H(bank1SelectOH, VecInit(
-            (0 until StoreQueueConfig.length / 2).map { index =>
-                io.forwardSources(2 * index + 1)
-            }
-        ))
-        val selectedSource = Mux(chooseBank1, bank1SelectedSource, bank0SelectedSource)
-        val bypassOH = VecInit(io.stdBypass.map { bypass =>
-            bypass.valid &&
-                (bypass.bits.sqindex & selectOH).orR &&
-                bypass.bits.sqindexHigh === selectedSource.sqindexHigh
-        }).asUInt
+        val selectedSource = Mux1H(selectOH, io.forwardSources)
+        val loadMask = forwardAccessMask
+        val coverage = VecInit(io.forwardSources.map(s =>
+            (s.alignedMask & loadMask) === loadMask)).asUInt
+        val bypassMatches = io.stdBypass.map { bypass =>
+            VecInit(io.forwardSources.map { source =>
+                bypass.valid && (bypass.bits.sqindex & source.sqindex).orR &&
+                    bypass.bits.sqindexHigh === source.sqindexHigh
+            }).asUInt
+        }
+        val bypassOH = VecInit(bypassMatches.map(m => (m & selectOH).orR)).asUInt
         val bypassHit = bypassOH.orR
         val selectedData = Mux(bypassHit,
             Mux1H(bypassOH, io.stdBypass.map(_.bits.data)),
             selectedSource.data)
-        val sourceValid = forwardPayloadPresent && selectOH.orR && !req.exception.orR
-        val loadMask = forwardAccessMask
-        val sourceMask = selectedSource.alignedMask
-        val fullCoverage = (sourceMask & loadMask) === loadMask
+        val sourceValid = forwardPayloadPresent && candidates.orR && !req.exception.orR
+        val fullCoverage = (selectOH & coverage).orR
+        val readyData = VecInit(io.forwardSources.map(_.dataValid)).asUInt |
+            bypassMatches.reduce(_ | _)
         val partialOverlap = sourceValid && !fullCoverage
-        val waitStoreData = sourceValid && fullCoverage &&
-            !selectedSource.dataValid && !bypassHit
-        val canForward = sourceValid && fullCoverage &&
-            (selectedSource.dataValid || bypassHit)
+        val waitStoreData = sourceValid && (selectOH & coverage & ~readyData).orR
+        val canForward = sourceValid && (selectOH & coverage & readyData).orR
+        assert(sourceValid === (forwardPayloadPresent && selectOH.orR && !req.exception.orR))
+        when(sourceValid) {
+            assert(fullCoverage === ((selectedSource.alignedMask & loadMask) === loadMask))
+            assert(canForward === (fullCoverage && (selectedSource.dataValid || bypassHit)))
+            assert(waitStoreData === (fullCoverage && !selectedSource.dataValid && !bypassHit))
+        }
         val alignedWord = alignForwardData(
             selectedData,
             selectedSource.paddr(1, 0),
@@ -913,7 +866,9 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
         loadPredSuccessNow(port) :=
             loadPredWakeReg(port).valid &&
             registeredPredictionLive &&
-            resolveIdentityMatches &&
+            // Both payloads are sampled on this lane's S1 advance. Check
+            // identity as an invariant below, not as a second tag lookup.
+            s2Valid(port) && isLoad(s2(port).req) &&
             s2ResponseFire(port) &&
             !s2Exception(port)
 
@@ -938,6 +893,9 @@ class DCache(useBlackBoxRam: Boolean = true) extends Module {
 
         when(io.loadPredResolve(port).valid) {
             assert(PopCount(loadPredWakeReg(port).bits.ldindex) === 1.U)
+            assert(loadPredSuccessNow(port) ===
+                (registeredPredictionLive && resolveIdentityMatches &&
+                    s2ResponseFire(port) && !s2Exception(port)))
             when(registeredPredictionLive) {
                 assert(resolveIdentityMatches,
                     s"DCache: channel $port predictive wake lost its S2 request")

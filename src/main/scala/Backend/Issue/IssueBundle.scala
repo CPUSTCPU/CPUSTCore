@@ -121,6 +121,8 @@ class IssueWakeup extends Bundle {
 }
 
 class IssueOut extends Bundle {
+    // Only MemIQ uses this port. Integer lanes use their two original tags.
+    val memReadAddr = UInt(wpreg.W)
     val uop = new DispatchUop
     val memOp = UInt(MEMQ_SZ.W)
 

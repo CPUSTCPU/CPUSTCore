@@ -645,9 +645,24 @@ class IntIssueQueue extends Module {
         (selectFireOH(0) | selectFireOH(1)) &
             fastWakeEligibleMask
     val selectCandidateMask = selectCandidateOH.reduce(_ | _)
-    val fastCandidateProducerMask =
-        (selectCandidateOH(0) | selectCandidateOH(1)) &
-            fastWakeEligibleMask
+    // Dispatch provides zero or one owner per source. Select its effective
+    // dependencies in parallel with arbitration. Only the final two-bit
+    // check waits for DCache, including the pending Load0 wake override.
+    val rawFastCandidates = (selectOH(0) | selectOH(1)) & fastWakeEligibleMask
+    def incomingFastWake(preg: UInt, rawOwner: UInt): Bool = {
+        // A producer allocated with this bundle cannot issue yet. Keep the
+        // free-slot allocator off the current-cycle wake and poison paths.
+        val owner = VecInit(io.residentIntProducers.map(p =>
+            p.valid && p.bits === preg)).asUInt
+        val selected = (owner & rawFastCandidates).orR
+        val dependencies = Mux1H(owner, entryLoadPoison)
+        val wake = selected && !(dependencies & ~loadPredSuccessMask).orR
+        val previous = (rawOwner & fastWakeEligibleMask &
+            (selectCandidateOH(0) | selectCandidateOH(1))).orR
+        assert(PopCount(owner) <= 1.U)
+        assert(wake === previous, "IntIQ: early producer selection changed enqueue wake")
+        wake
+    }
 
     assert((p2DeferredBlockMask & selectCandidateMask) === 0.U)
 
@@ -899,7 +914,7 @@ class IntIssueQueue extends Module {
     val freeIndices = Module(new ClusterFreeIndexQueue(
         numEntries = intNiq,
         allocWidth = ndcd,
-        useCompactBankPayload = true
+        useCompactBankPayload = false
     ))
     val allocOH = freeIndices.io.allocOH
     io.dispatchAllocOH := allocOH
@@ -933,7 +948,11 @@ class IntIssueQueue extends Module {
 
     freeIndices.io.flush := io.flush
     freeIndices.io.allocCount := OHToUInt(io.dispatch.reqCountOH)
-    freeIndices.io.allocate := enqFire.asUInt.orR
+    // A zero request consumes nothing. Do not route the packed lane
+    // valids back into the free-list write window.
+    freeIndices.io.allocate := io.dispatch.bundleFire
+    assert((io.dispatch.bundleFire && !io.dispatch.reqCountOH(0)) ===
+        enqFire.asUInt.orR)
     freeIndices.io.fastReleaseOH := selectFireOH
     freeIndices.io.registeredReturnOH := VecInit.fill(ndcd)(0.U(intNiq.W))
     freeIndices.io.registeredReturnCount := 0.U
@@ -1212,9 +1231,9 @@ class IntIssueQueue extends Module {
                 inUop.reg.psrc2 =/= 0.U &&
                 !inUop.reg.psrc2Ready
         val src1IntProducerFastWake =
-            (src1IntProducerOH & fastCandidateProducerMask).orR
+            incomingFastWake(inUop.reg.psrc1, src1IntProducerOH)
         val src2IntProducerFastWake =
-            (src2IntProducerOH & fastCandidateProducerMask).orR
+            incomingFastWake(inUop.reg.psrc2, src2IntProducerOH)
         val src1IntProducerAfterRelease = Mux(
             src1NeedsProducer,
             src1IntProducerOH & (~selectCandidateMask).asUInt,

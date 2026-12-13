@@ -10,7 +10,8 @@ case class MemSysConfig(
     l2LineBytes: Int = MemorySystemConfig.L2Cache.lineBytes,
     l2WriteAllocate: Boolean = true,
     storeMissCoalesceCycles: Int = 32,
-    l2EarlyMissResponse: Boolean = false
+    l2EarlyMissResponse: Boolean = false,
+    enableMicroTlb: Boolean = MemorySystemConfig.MMU.enableMicroTlb
 ) {
     require(storeMissCoalesceCycles >= 0)
 }

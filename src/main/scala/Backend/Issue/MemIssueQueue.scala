@@ -298,7 +298,27 @@ class MemIssueQueue extends Module {
     // Compute the RR pair beside exact-oldest.  Selecting the first RR grant
     // that is not oldest is equivalent to RR(addressMask & ~oldest), but avoids
     // putting the age result in front of the secondary picker.
-    val rrAddressGrantOH = PickNRotOHParallel(
+    // For six slots a candidate and all predecessors fit in one LUT6.
+    // Evaluate fixed priority orders and select only the winning bitmap.
+    def smallRoundRobin(req: UInt, baseOH: UInt, count: Int): Vec[UInt] = {
+        val size = req.getWidth
+        val results = VecInit((0 until count).map { rank =>
+            Mux1H((0 until size).map { start =>
+                val bits = VecInit((0 until size).map { i =>
+                    val distance = (i + size - start) % size
+                    val earlier = (0 until distance).map(j => req((start + j) % size))
+                    if (distance < rank) false.B
+                    else if (distance == 0) req(i)
+                    else if (rank == 0) req(i) && !VecInit(earlier).asUInt.orR
+                    else req(i) && PopCount(earlier) === rank.U
+                })
+                baseOH(start) -> bits.asUInt
+            })
+        })
+        assert(results.asUInt === PickNRotOHParallel(req, baseOH, count).asUInt)
+        results
+    }
+    val rrAddressGrantOH = smallRoundRobin(
         req    = addressMask,
         baseOH = addressSelectBaseOH,
         count  = memNissue
@@ -313,7 +333,7 @@ class MemIssueQueue extends Module {
     addressGrantOH(0) := oldestAddressOH
     addressGrantOH(1) := secondaryAddressGrantOH
 
-    val dataGrantOH = PickNRotOHParallel(
+    val dataGrantOH = smallRoundRobin(
         req    = dataMask,
         baseOH = dataSelectBaseOH,
         count  = memNissue
@@ -409,6 +429,11 @@ class MemIssueQueue extends Module {
         selectedBits(p).src1Read :=
             selectedMemOp(p) === MEM_LD || selectedMemOp(p) === MEM_STA
         selectedBits(p).src2Read := selectedMemOp(p) === MEM_STD
+        // Both operands are already available in the queue. Register the
+        // selected address beside the issued uop, including stall/recovery.
+        selectedBits(p).memReadAddr :=
+            Mux1H(selectedLdOH(p) | selectedStaOH(p), entries.map(_.uop.reg.psrc1)) |
+            Mux1H(selectedStdOH(p), entries.map(_.uop.reg.psrc2))
         selectedBits(p).src1FastWakeup := Mux(
             selectedValid,
             Mux1H(selectOH(p), effectiveSrc1FastWakeup),
@@ -626,7 +651,11 @@ class MemIssueQueue extends Module {
 
     freeIndices.io.flush := io.flush
     freeIndices.io.allocCount := OHToUInt(io.dispatch.reqCountOH)
-    freeIndices.io.allocate := enqFire.asUInt.orR
+    // A zero request consumes nothing. Do not route the packed lane
+    // valids back into the free-list write window.
+    freeIndices.io.allocate := io.dispatch.bundleFire
+    assert((io.dispatch.bundleFire && !io.dispatch.reqCountOH(0)) ===
+        enqFire.asUInt.orR)
 
     // releasedQ is the registered set of entries released in the preceding
     // cycle. Current issue/select logic therefore stops at releasedQ and cannot

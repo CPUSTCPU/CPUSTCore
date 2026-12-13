@@ -44,8 +44,8 @@ class Dispatch extends Module {
         io.in(i).bits.ctrl.iqType === IQT_MEM
     ))
 
-    val needIntIq = isInt.asUInt.orR
-    val needMemIq = isMem.asUInt.orR
+    val needIntIq = !io.intLayout.countOH(0)
+    val needMemIq = !io.memLayout.countOH(0)
 
     val robCanAccept = io.rob.canAccept
     val lsqCanAccept = !needLsq || io.lsq.canAccept
@@ -162,6 +162,7 @@ class Dispatch extends Module {
 
     private def packToIq(
         route: Vec[Bool],
+        layout: CPUSTC.backend.rename.IqLayout,
         uops: Vec[DispatchUop]
     ): (UInt, Vec[Valid[DispatchUop]]) = {
         val portMap = Wire(Vec(ndcd, UInt(ndcd.W)))
@@ -178,7 +179,10 @@ class Dispatch extends Module {
             countOH = Mux(route(i), countNext, countOH)
         }
 
-        val portMapTrans = Transpose(portMap)
+        val portMapTrans = layout.sourceOH
+        // Retain the original compactor as a reference on every cycle.
+        assert(portMapTrans.asUInt === Transpose(portMap).asUInt)
+        assert(layout.countOH === countOH)
 
         val out = Wire(Vec(ndcd, Valid(new DispatchUop)))
         for (j <- 0 until ndcd) {
@@ -192,7 +196,7 @@ class Dispatch extends Module {
             )
         }
 
-        (countOH, out)
+        (layout.countOH, out)
     }
 
     val dispatchUops = Wire(Vec(ndcd, new DispatchUop))
@@ -205,8 +209,8 @@ class Dispatch extends Module {
         )
     }
 
-    val (intReqCountOH, intEnq) = packToIq(isInt, dispatchUops)
-    val (memReqCountOH, memEnq) = packToIq(isMem, dispatchUops)
+    val (intReqCountOH, intEnq) = packToIq(isInt, io.intLayout, dispatchUops)
+    val (memReqCountOH, memEnq) = packToIq(isMem, io.memLayout, dispatchUops)
 
     private def rawIntProducerMask(preg: UInt): UInt = {
         val residentMatches = VecInit((0 until intNiq).map { slot =>
@@ -228,6 +232,8 @@ class Dispatch extends Module {
         residentMatches | bundleMatches
     }
 
+    io.intIq.bundleFire := canDispatch
+    io.memIq.bundleFire := canDispatch
     io.intIq.reqCountOH := intReqCountOH
     io.memIq.reqCountOH := memReqCountOH
 

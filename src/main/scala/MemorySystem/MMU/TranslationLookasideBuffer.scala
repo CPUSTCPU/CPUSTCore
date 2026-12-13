@@ -4,7 +4,7 @@ import chisel3._
 import chisel3.util._
 
 import CPUSTC.backend.{AddressTranslationState, DMW, TLBEntry, TLBPageEntry, TLBELO}
-import CPUSTC.config.ExpCode
+import CPUSTC.config.{ExpCode, MemorySystemConfig}
 import CPUSTC.config.SystemOp
 import CPUSTC.memory.{SysMemCmd, SysMemResp}
 
@@ -69,7 +69,8 @@ class TLBIO(nPorts: Int, nEntries: Int, epochBits: Int) extends Bundle {
 /** A single architectural MainTLB with three small translation caches.
   *
   * Direct-address, DMW, and MicroTLB hits return through a one-entry registered
-  * response per port. A MicroTLB miss is serialized through the one MainTLB
+  * response per port. MicroTLBs are optional and default to disabled. A
+  * translated request without a MicroTLB hit is serialized through the MainTLB
   * scanner, which examines four entries per cycle. The 32-entry associative
   * compare therefore never appears on an ICache or AGU timing path.
   */
@@ -78,7 +79,8 @@ class TLB(
     nEntries: Int = 32,
     scanWidth: Int = 4,
     microEntries: Int = 4,
-    epochBits: Int = 4
+    epochBits: Int = 4,
+    enableMicroTlb: Boolean = MemorySystemConfig.MMU.enableMicroTlb
 ) extends Module {
     require(nPorts > 0)
     require(nEntries >= 2 && isPow2(nEntries))
@@ -422,7 +424,9 @@ class TLB(
         )
         val directMode = !pageMode
         val microHits = VecInit((0 until microEntries).map { slot =>
-            val residentMatch = if (i == 0) {
+            val residentMatch = if (!enableMicroTlb) {
+                false.B
+            } else if (i == 0) {
                 residentFetchMicroMatch(
                     micro(i)(slot),
                     io.req(i).bits.vaddr,
@@ -745,7 +749,7 @@ class TLB(
             portRespFast(client) := false.B
             portRespValid(client) := true.B
 
-            when(lookupFound) {
+            when(lookupFound && enableMicroTlb.B) {
                 micro(client)(microReplace(client)) := lookupEntry
                 microValid(client)(microReplace(client)) := true.B
                 microReplace(client) := microReplace(client) + 1.U

@@ -111,6 +111,8 @@ class Backend(
 
     rename.io.in <> io.decode
     dispatch.io.in <> rename.io.out
+    dispatch.io.intLayout := rename.io.intLayout
+    dispatch.io.memLayout := rename.io.memLayout
 
     dispatch.io.intIq <> intIq.io.dispatch
     dispatch.io.memIq <> memIq.io.dispatch
