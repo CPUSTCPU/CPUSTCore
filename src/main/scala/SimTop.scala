@@ -513,7 +513,7 @@ private[CPUSTC] object ChipLabTopGenerator {
 object GenerateChipLabTop extends App {
     import ChipLabTopGenerator._
 
-    require(args.length <= 2, "Usage: GenerateChipLabTop [single|split] [static|d0|d1|d2|l0|r1|n1]")
+    require(args.length <= 2, "Usage: GenerateChipLabTop [single|split] [static|d0|d1|d2|d3|l0|r1|n1]")
     val mode = BpuMode.parse(args.lift(1).getOrElse("static"))
     layoutFromArgs(args.take(1).toSeq) match {
         case SingleFile =>

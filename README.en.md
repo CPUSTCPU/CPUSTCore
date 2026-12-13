@@ -103,6 +103,29 @@ common `CPUSTC.*` top-level package.
 The complete ChipLab functional, performance, implementation, and bitstream
 flow depends on an external ChipLab project and is not included here.
 
+### D3 dynamic prediction at 100 MHz
+
+D3 keeps the D2 predictor and simplifies the write enable for the deferred wakeup destination in the integer issue queue.
+Select `d3` explicitly to generate the tested design. Omitting the mode selects static prediction.
+
+```bash
+sbt 'runMain CPUSTC.GenerateChipLabTop single d3'
+```
+
+Vivado 2023.2 targeted `xc7a200tfbg676-2` with the original ChipLab strategies. All slacks are in ns.
+
+| Stage | WNS | TNS | WHS | THS | Failing setup / hold endpoints |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synthesis | −0.139 | −0.139 | −0.806 | −94.190 | 1 / 233 |
+| Routing | +0.009 | 0 | +0.051 | 0 | 0 / 0 |
+
+All 105,936 nets routed without errors. Internal timing passed with 9 ps of setup margin.
+External delays remain unspecified for 17 inputs and 42 outputs.
+The delayed SRAM simulation passed all 19 benchmarks with 3,567,699 retired instructions in
+2,732,458 CPU cycles (aggregate IPC 1.305674). Relative to `fee913d` at 95.05 MHz, the geometric
+mean IPC ratio was 0.987970×. Combining simulated IPC with the timing-qualified clock gives an
+estimated **3.94% throughput gain**. No hardware tests were run.
+
 ### Dynamic prediction and BTB indexing (D1 and D2)
 
 D1 uses local BTB counters for fast direction prediction and retains MiniTAGE and the RAS.

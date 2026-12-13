@@ -99,7 +99,9 @@ class Frontend(
 ) extends Module {
     private val registeredPrediction = bpuMode == BpuMode.R1
     private val nextBlock = bpuMode == BpuMode.N1
-    val indexRequest = if (bpuMode == BpuMode.D2) Some(IO(Output(new BtbIndexRequest))) else None
+    val indexRequest = if (bpuMode == BpuMode.D2 || bpuMode == BpuMode.D3) {
+        Some(IO(Output(new BtbIndexRequest)))
+    } else None
     override def desiredName: String =
         if (bpuMode == BpuMode.R1) "RegisteredPredictionFrontend" else "Frontend"
     val io = IO(new FrontendIO(enablePerfCounters))
@@ -126,7 +128,7 @@ class Frontend(
     val ifu  = Module(new InstructionFetchUnit(useBlackBoxRam, nextBlock))
     val ibuf = Module(new InstructionBuffer(useBlackBoxRam))
     val ftq  = Module(new FetchTargetQueue(useBlackBoxRam,
-        hasHistory = Set[BpuMode](BpuMode.D0, BpuMode.D1, BpuMode.D2).contains(bpuMode),
+        hasHistory = Set[BpuMode](BpuMode.D0, BpuMode.D1, BpuMode.D2, BpuMode.D3).contains(bpuMode),
         nextBlock = nextBlock))
 
     val pc = RegInit((0x1c000000L - 4 * nfch).U(32.W))
@@ -208,7 +210,7 @@ class Frontend(
 
     // A late predecode repair updates NPC state at the clock edge and flushes
     // the current IFU packet. It must not feed the same cycle's BPU request
-    // address. D0, D1, D2 and L0 forward the early target in the same cycle.
+    // address. D0 through D3 and L0 forward the early target in the same cycle.
     val holdRequest =
         redirectTargetPending ||
         fetchFaultActive ||
@@ -289,7 +291,7 @@ class Frontend(
             assert(redirectTargetPending && ifu.io.npc.req.asUInt === heldReq.asUInt)
         }
     } else {
-        // D2 folds the nonpredicted path independently of the early target.
+        // D2 and D3 fold the nonpredicted path independently of the early target.
         indexRequest.foreach { req =>
             req.useEarly := !pipelineFlush && rawEarlyRedirect
             req.fallbackPc := Mux(pipelineFlush, pipelineRequestPc, baseRequestPc)

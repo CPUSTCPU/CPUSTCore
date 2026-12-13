@@ -12,6 +12,7 @@ object BpuMode {
     case object D0 extends BpuMode
     case object D1 extends BpuMode
     case object D2 extends BpuMode
+    case object D3 extends BpuMode
     case object L0 extends BpuMode
     case object R1 extends BpuMode
     case object N1 extends BpuMode
@@ -21,6 +22,7 @@ object BpuMode {
         case "d0" => D0
         case "d1" => D1
         case "d2" => D2
+        case "d3" => D3
         case "l0" => L0
         case "r1" => R1
         case "n1" => N1

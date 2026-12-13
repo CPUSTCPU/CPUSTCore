@@ -27,7 +27,8 @@ class Backend(
     enableCommitDebug: Boolean = false,
     enablePerfCounters: Boolean = false,
     maxCommitPerCycle: Int = ncmt,
-    memSysConfig: MemSysConfig = MemSysConfig()
+    memSysConfig: MemSysConfig = MemSysConfig(),
+    relaxDeferredPdestEnable: Boolean = false
 ) extends Module {
     val io = IO(new BackendIO(enableCommitDebug, enablePerfCounters))
 
@@ -39,7 +40,7 @@ class Backend(
         enableDebug = false
     ))
 
-    val intIq      = Module(new IntIssueQueue)
+    val intIq      = Module(new IntIssueQueue(relaxDeferredPdestEnable))
     val memIq      = Module(new MemIssueQueue)
 
     val regRead    = Module(new RegisterRead)

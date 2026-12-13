@@ -16,7 +16,7 @@ import CPUSTC.backend.branch.BranchMask
 import CPUSTC.backend.dispatch.DispatchUop
 import CPUSTC.utils.{ClusterFreeIndexQueue, XilinxFdreWakeCatcher}
 
-class IntIssueQueue extends Module {
+class IntIssueQueue(relaxDeferredPdestEnable: Boolean = false) extends Module {
     val io = IO(new IntIssueQueueIO)
 
     require(intNissue == 3)
@@ -1079,12 +1079,30 @@ class IntIssueQueue extends Module {
     }.otherwise {
         p2DeferredBlockMask := p2DeferredNextMask
 
-        when(
-            p2DeferredMatchMask.orR &&
+        // D3 drops the late match reduction from CE. With neither a survivor
+        // nor a new match, the next mask is empty and pdest is unobservable.
+        val writePdest = if (relaxDeferredPdestEnable) {
             !p2DeferredSurvivorMask.orR
-        ) {
+        } else {
+            p2DeferredMatchMask.orR && !p2DeferredSurvivorMask.orR
+        }
+        when(writePdest) {
             p2DeferredPdest := io.wakeup(2).bits.pdest
         }
+    }
+
+    if (relaxDeferredPdestEnable) {
+        val ref = Module(new DeferredWakeReference)
+        ref.io.flush := io.flush
+        ref.io.killed := entryKilled.asUInt
+        ref.io.matches := p2DeferredMatchMask
+        ref.io.fixedAccepted := io.p2FixedWakeAccepted
+        ref.io.wakePdest := io.wakeup(2).bits.pdest
+        ref.io.baseReady := baseReady
+        ref.io.observedMask := p2DeferredBlockMask
+        ref.io.observedPdest := p2DeferredPdest
+        ref.io.observedAccepted := p2DeferredAccepted
+        ref.io.observedIssue := io.canIssueMask
     }
 
     when(io.p2DeferredWake) {
@@ -1491,4 +1509,41 @@ class IntIssueQueue extends Module {
         assert(OHToUInt(io.dispatch.reqCountOH) === PopCount(dispatchEnqValid))
     }
 
+}
+
+// Assertion-only copy of the D2 transition. It has no outputs to the queue.
+// Keep acceptance dependent on this copy's valid mask and saved destination.
+private[issue] class DeferredWakeReference extends Module {
+    val io = IO(new Bundle {
+        val flush = Input(Bool())
+        val killed = Input(UInt(intNiq.W))
+        val matches = Input(UInt(intNiq.W))
+        val fixedAccepted = Input(Bool())
+        val wakePdest = Input(UInt(wpreg.W))
+        val baseReady = Input(UInt(intNiq.W))
+        val observedMask = Input(UInt(intNiq.W))
+        val observedPdest = Input(UInt(wpreg.W))
+        val observedAccepted = Input(Bool())
+        val observedIssue = Input(UInt(intNiq.W))
+    })
+    val mask = RegInit(0.U(intNiq.W))
+    val pdest = RegInit(0.U(wpreg.W))
+    val survivors = mask & ~io.killed
+    val accepted = mask.orR && io.fixedAccepted && io.wakePdest === pdest
+    when(io.flush) {
+        mask := 0.U
+    }.otherwise {
+        mask := Mux(accepted, 0.U, survivors) | io.matches
+        when(io.matches.orR && !survivors.orR) {
+            pdest := io.wakePdest
+        }
+    }
+
+    assert(io.observedMask === mask, "D3 deferred mask differs from D2")
+    when(mask.orR) {
+        assert(io.observedPdest === pdest, "D3 active pdest differs from D2")
+    }
+    assert(io.observedAccepted === accepted, "D3 deferred acceptance differs from D2")
+    assert(io.observedIssue === (io.baseReady & ~mask & ~io.killed),
+        "D3 issue mask differs from D2")
 }

@@ -94,7 +94,8 @@ class CPUSTCore(
         enableCommitDebug = enableCommitDebug,
         enablePerfCounters = enablePerfCounters,
         maxCommitPerCycle = maxCommitPerCycle,
-        memSysConfig = memSysConfig
+        memSysConfig = memSysConfig,
+        relaxDeferredPdestEnable = bpuMode == BpuMode.D3
     ))
     val memory   = Module(new MemorySubSystem(
         useBlackBoxRam = useBlackBoxRam,
@@ -229,7 +230,7 @@ class CPUSTCore(
         val predictor = bpuMode match {
             case BpuMode.D0 => Module(new BPU(useBlackBoxRam)).io
             case BpuMode.D1 => Module(new BPU(useBlackBoxRam, localFastOnly = true)).io
-            case BpuMode.D2 =>
+            case BpuMode.D2 | BpuMode.D3 =>
                 val d2 = Module(new BPU(useBlackBoxRam, localFastOnly = true, parallelIndex = true))
                 d2.indexRequest.get := frontend.indexRequest.get
                 d2.io
